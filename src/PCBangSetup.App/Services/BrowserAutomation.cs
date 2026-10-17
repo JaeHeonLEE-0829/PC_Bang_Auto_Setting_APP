@@ -572,6 +572,22 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
         var full = BrowserDocumentAddress.Read(window, displayed, output.Add);
         output.Add($"MSAA trustedGoogle={IsTrustedAddress(full, "accounts.google.com")}; trustedYouTube={BrowserDetection.IsServiceAddress(true, full)}");
         output.Add($"Resolved address trustedGoogle={IsTrustedAddress(Address(false), "accounts.google.com")}");
+        string resolved = Address(false);
+        output.Add($"Service page: chzzk={BrowserDetection.IsServiceAddress(false, resolved)}; youtube={BrowserDetection.IsServiceAddress(true, resolved)}");
+        if (BrowserDetection.IsServiceAddress(false, resolved) || BrowserDetection.IsServiceAddress(true, resolved))
+            foreach (bool visibleOnly in new[] { true, false })
+            {
+                var controls = new[] { ControlType.Button, ControlType.Hyperlink, ControlType.MenuItem }
+                    .SelectMany(type => Elements(root, type, visibleOnly)).Where(InDocument).Where(e => e.Current.IsEnabled).ToArray();
+                var evidence = controls.Select(e => new BrowserControl(e.Current.Name, e.Current.AutomationId, e.Current.ClassName)).ToArray();
+                output.Add($"Service controls: visibleOnly={visibleOnly}; count={controls.Length}; chzzkEvidence={BrowserDetection.HasLoginEvidence(false, resolved, evidence)}; youtubeEvidence={BrowserDetection.HasLoginEvidence(true, resolved, evidence)}; unnamed={controls.Count(e => string.IsNullOrWhiteSpace(e.Current.Name))}; profileClass={controls.Count(e => e.Current.ClassName.Contains("profile", StringComparison.OrdinalIgnoreCase))}");
+            }
+        if (BrowserDetection.IsServiceAddress(false, resolved))
+            foreach (var type in new[] { ControlType.Button, ControlType.Hyperlink, ControlType.Image, ControlType.Group, ControlType.Text })
+            {
+                var nodes = Elements(root, type, visibleOnly: false).Where(InDocument).ToArray();
+                output.Add($"CHZZK label evidence: type={type.ProgrammaticName}; name={nodes.Count(e => BrowserDetection.HasLoginEvidence(false, resolved, [new BrowserControl(e.Current.Name)]))}; help={nodes.Count(e => BrowserDetection.HasLoginEvidence(false, resolved, [new BrowserControl(e.Current.HelpText)]))}; profileClass={nodes.Count(e => e.Current.ClassName.Contains("profile", StringComparison.OrdinalIgnoreCase))}");
+            }
         var fields = new[] { ControlType.Edit, ControlType.ComboBox }.SelectMany(type => Elements(root, type)).Where(InDocument).ToArray();
         output.Add($"Document inputs={fields.Length}; Google identifier matches={fields.Count(e => BrowserDetection.IsUserInput(true, e.Current.Name, e.Current.AutomationId, e.Current.IsPassword, e.Current.HelpText, e.Current.LabeledBy?.Current.Name ?? ""))}; password inputs={fields.Count(e => e.Current.IsPassword)}");
         for (int i = 0; i < fields.Length; i++)
