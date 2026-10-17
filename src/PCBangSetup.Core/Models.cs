@@ -49,6 +49,7 @@ public sealed class SessionJournal
     public Dictionary<string, int> LoginPhases { get; set; } = [];
     public bool AnyDeskConnectionRequested { get; set; }
     public bool AnyDeskRememberLoginApplied { get; set; }
+    public bool AnyDeskRememberLoginRequested { get; set; }
     public string AnyDeskSettingsRevision { get; set; } = "";
 }
 

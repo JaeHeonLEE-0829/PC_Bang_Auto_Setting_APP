@@ -36,7 +36,7 @@ public sealed class SetupCoordinator
         if (vault.AnyDeskSettingsRevision.Length > 0 && Journal.AnyDeskSettingsRevision != vault.AnyDeskSettingsRevision)
         {
             Journal.AnyDeskSettingsRevision = vault.AnyDeskSettingsRevision;
-            Journal.AnyDeskConnectionRequested = false; Journal.AnyDeskRememberLoginApplied = false;
+            Journal.AnyDeskConnectionRequested = false; Journal.AnyDeskRememberLoginApplied = false; Journal.AnyDeskRememberLoginRequested = false;
             Update("anydesk", StepState.Pending, "보관함의 변경된 AnyDesk 설정으로 연결을 준비합니다.");
         }
         foreach (var step in SetupCatalog.Steps)
@@ -106,7 +106,7 @@ public sealed class SetupCoordinator
     public void QueueAnyDeskReconnect()
     {
         if (Journal == null || Journal.Cleaned || continuation != null) throw new SetupException("진행 중인 세팅을 마친 뒤 AnyDesk 다시 연결을 눌러 주세요.");
-        Journal.AnyDeskConnectionRequested = false; Journal.AnyDeskRememberLoginApplied = false;
+        Journal.AnyDeskConnectionRequested = false; Journal.AnyDeskRememberLoginApplied = false; Journal.AnyDeskRememberLoginRequested = false;
         Update("anydesk", StepState.Pending, "사용자가 AnyDesk 다시 연결을 요청했습니다. 기존 연결을 종료하지 않고 새 연결 요청을 준비합니다.");
     }
 
@@ -173,7 +173,7 @@ public sealed class SetupCoordinator
             previous.AnyDeskPassword != updated.AnyDeskPassword || previous.AnyDeskRememberLogin != updated.AnyDeskRememberLogin)
         {
             Journal.AnyDeskConnectionRequested = false;
-            Journal.AnyDeskRememberLoginApplied = false;
+            Journal.AnyDeskRememberLoginApplied = false; Journal.AnyDeskRememberLoginRequested = false;
             Update("anydesk", StepState.Pending, "AnyDesk 주소·접속 비밀번호·자동 로그인 설정을 수정했습니다. 다시 시도하면 변경한 설정으로 연결을 요청합니다.");
         }
         store.Save(Journal);
@@ -195,6 +195,7 @@ public sealed class SetupCoordinator
             case "anydesk":
                 await PrepareAnyDeskAsync(vault.AnyDeskAddress, vault.AnyDeskPassword, vault.AnyDeskRememberLogin, token);
                 Update(id, StepState.Completed, !Journal!.AnyDeskConnectionRequested ? "AnyDesk 준비 완료 · 자동 연결 사용 안 함"
+                    : Journal.AnyDeskRememberLoginRequested && !Journal.AnyDeskRememberLoginApplied ? "연결 요청 완료 · 자동 로그인 선택 전달(상태 자동 확인 불가)"
                     : vault.AnyDeskRememberLogin && !Journal.AnyDeskRememberLoginApplied ? "연결 요청 완료 · 자동 로그인 체크는 확인되지 않았습니다."
                     : Journal.AnyDeskRememberLoginApplied ? "연결 요청과 자동 로그인 체크를 확인했습니다."
                     : vault.AnyDeskPassword.Length > 0 ? "접속 비밀번호 자동 전달 · 연결 요청 완료" : "연결 요청 완료 · 필요한 인증은 AnyDesk에서 직접 진행해 주세요.");
@@ -290,18 +291,19 @@ public sealed class SetupCoordinator
                 Logged?.Invoke("기존 AnyDesk 설정 백업을 완료하지 못해 자동 로그인 체크는 생략합니다. 기존 연결과 설정은 유지합니다.");
             }
         }
-        if (await AnyDeskSessionRequest.LaunchOnceAsync(Journal!, address, password,
-            (arguments, input, ct) => ProcessTools.StartWithInputAsync(executable, arguments, input, ct), () => store.Save(Journal!), token))
+        var existingDialogs = canRemember ? AnyDeskAutomation.CaptureExistingDialogs(executable) : null;
+        if (await AnyDeskSessionRequest.LaunchWithAuthenticationAsync(Journal!, address, password, canRemember,
+            (arguments, input, ct) => ProcessTools.StartWithInputAsync(executable, arguments, input, ct),
+            (checkpoint, ct) => AnyDeskAutomation.AuthenticateAsync(executable, address, password, TimeSpan.FromSeconds(30), checkpoint, ct, existingDialogs),
+            () => store.Save(Journal!), token))
         {
-            Logged?.Invoke("집 PC AnyDesk 주소 " + AnyDeskTarget.Normalize(address) + "로 연결을 요청했습니다. " +
-                (password.Length > 0 ? "보관함의 접속 비밀번호를 자동 전달했습니다. 추가 승인이 표시되면 직접 완료해 주세요." : "필요한 비밀번호·승인은 AnyDesk에서 직접 완료해 주세요."));
+            Logged?.Invoke("집 PC AnyDesk 주소 " + AnyDeskTarget.Normalize(address) + "로 연결을 요청했습니다.");
+            if (password.Length > 0 && (!canRemember || Journal!.AnyDeskRememberLoginRequested))
+                Logged?.Invoke("보관함의 AnyDesk 접속 비밀번호를 자동 전달했습니다. 추가 승인이 표시되면 직접 완료해 주세요.");
             if (canRemember)
-            {
-                bool applied = await AnyDeskAutomation.EnableRememberLoginAsync(executable, address, TimeSpan.FromSeconds(30), token);
-                Journal!.AnyDeskRememberLoginApplied = applied; store.Save(Journal);
-                Logged?.Invoke(applied ? "AnyDesk ‘다음부터 자동 로그인’ 체크를 확인했습니다."
-                    : "자동 로그인 체크박스를 확인하지 못했습니다. 이미 연결된 경우에는 기존 연결을 유지합니다. 다음 신규 연결에서 체크 여부를 확인해 주세요.");
-            }
+                Logged?.Invoke(Journal!.AnyDeskRememberLoginApplied ? "AnyDesk ‘다음부터 자동 로그인’ 체크 상태를 확인했습니다."
+                    : Journal.AnyDeskRememberLoginRequested ? "AnyDesk ‘나중에 자동 로그인’ 선택 동작을 전달했습니다. 이 버전은 체크 상태를 자동으로 읽을 수 없습니다."
+                    : "새 인증 창을 찾지 못했습니다. 이미 자동 연결됐는지 AnyDesk 화면을 확인해 주세요. 기존 연결은 유지합니다.");
         }
     }
 

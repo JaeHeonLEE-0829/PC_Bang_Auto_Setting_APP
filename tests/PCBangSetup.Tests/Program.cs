@@ -137,6 +137,7 @@ AsyncTest("The stdin process transport preserves Unicode and shell metacharacter
 Test("Remember-login matching accepts only the requested checkbox and exact remote address", () =>
 {
     Check(AnyDeskAutomation.IsRememberLoginLabel("지금부터 자동으로 로그인"));
+    Check(AnyDeskAutomation.IsRememberLoginLabel("나중에 자동 로그인"));
     Check(AnyDeskAutomation.IsRememberLoginLabel("Log in automatically from now on"));
     Check(!AnyDeskAutomation.IsRememberLoginLabel("다른 컴퓨터가 로그인 정보를 저장하도록 허용"));
     Check(!AnyDeskAutomation.IsRememberLoginLabel("비밀번호 저장"));
@@ -144,6 +145,92 @@ Test("Remember-login matching accepts only the requested checkbox and exact remo
     Check(!AnyDeskAutomation.ContainsTarget("01179436160 - AnyDesk", AnyDeskTarget.DefaultAddress));
     Check(!AnyDeskAutomation.ContainsTarget("11794361601 - AnyDesk", AnyDeskTarget.DefaultAddress));
     Check(!AnyDeskAutomation.ContainsTarget("AnyDesk", ""));
+});
+AsyncTest("Remembering AnyDesk login opens address-only then checkpoints selection before authentication", async () =>
+{
+    var store = Store(Area()); var journal = new SessionJournal(); var events = new List<string>();
+    Check(await AnyDeskSessionRequest.LaunchWithAuthenticationAsync(journal, AnyDeskTarget.DefaultAddress, data.AnyDeskPassword, true,
+        (arguments, input, _) => { Check(arguments.SequenceEqual(new[] { AnyDeskTarget.DefaultAddress }) && input == null); events.Add("address"); return Task.CompletedTask; },
+        (checkpoint, _) =>
+        {
+            events.Add("choice"); checkpoint(RememberLoginResult.RequestedUnverified);
+            var saved = store.Load(journal.Id);
+            Check(saved.AnyDeskConnectionRequested && saved.AnyDeskRememberLoginRequested && !saved.AnyDeskRememberLoginApplied);
+            events.Add("password");
+            return Task.FromResult(RememberLoginResult.RequestedUnverified);
+        }, () => store.Save(journal), CancellationToken.None));
+    Check(events.SequenceEqual(new[] { "address", "choice", "password" }));
+    Check(!System.Text.Json.JsonSerializer.Serialize(store.Load(journal.Id)).Contains(data.AnyDeskPassword));
+});
+AsyncTest("A readable checked state and an unverified custom click remain distinct after restart", async () =>
+{
+    foreach (var result in new[] { RememberLoginResult.Confirmed, RememberLoginResult.RequestedUnverified, RememberLoginResult.NotFound })
+    {
+        var store = Store(Area()); var journal = new SessionJournal();
+        await AnyDeskSessionRequest.LaunchWithAuthenticationAsync(journal, AnyDeskTarget.DefaultAddress, "", true,
+            (_, _, _) => Task.CompletedTask, (checkpoint, _) => { checkpoint(result); return Task.FromResult(result); }, () => store.Save(journal), CancellationToken.None);
+        var saved = store.Load(journal.Id);
+        Check(saved.AnyDeskRememberLoginRequested == (result != RememberLoginResult.NotFound));
+        Check(saved.AnyDeskRememberLoginApplied == (result == RememberLoginResult.Confirmed));
+    }
+});
+AsyncTest("Failure after an AnyDesk choice does not toggle or submit again on ordinary retry", async () =>
+{
+    var journal = new SessionJournal(); int launches = 0, authentications = 0;
+    Task Launch(string[] a, string? p, CancellationToken _) { launches++; return Task.CompletedTask; }
+    Task<RememberLoginResult> Authenticate(Action<RememberLoginResult> checkpoint, CancellationToken _)
+    {
+        authentications++; checkpoint(RememberLoginResult.RequestedUnverified); throw new UserActionRequiredException("synthetic interruption");
+    }
+    bool failed = false;
+    try { await AnyDeskSessionRequest.LaunchWithAuthenticationAsync(journal, AnyDeskTarget.DefaultAddress, data.AnyDeskPassword, true, Launch, Authenticate, () => { }, CancellationToken.None); }
+    catch (UserActionRequiredException) { failed = true; }
+    Check(failed && journal.AnyDeskConnectionRequested && journal.AnyDeskRememberLoginRequested && !journal.AnyDeskRememberLoginApplied);
+    Check(!await AnyDeskSessionRequest.LaunchWithAuthenticationAsync(journal, AnyDeskTarget.DefaultAddress, data.AnyDeskPassword, true, Launch, Authenticate, () => { }, CancellationToken.None));
+    Check(launches == 1 && authentications == 1);
+});
+AsyncTest("Missing AnyDesk dialogs neither send a second password request nor claim selection", async () =>
+{
+    var journal = new SessionJournal(); int launches = 0;
+    await AnyDeskSessionRequest.LaunchWithAuthenticationAsync(journal, AnyDeskTarget.DefaultAddress, data.AnyDeskPassword, true,
+        (_, input, _) => { launches++; Check(input == null); return Task.CompletedTask; },
+        (_, _) => Task.FromResult(RememberLoginResult.NotFound), () => { }, CancellationToken.None);
+    Check(launches == 1 && !journal.AnyDeskRememberLoginApplied && !journal.AnyDeskRememberLoginRequested);
+});
+AsyncTest("Without remember-login the verified stdin route skips all dialog interactions", async () =>
+{
+    var journal = new SessionJournal();
+    Check(await AnyDeskSessionRequest.LaunchWithAuthenticationAsync(journal, AnyDeskTarget.DefaultAddress, data.AnyDeskPassword, false,
+        (arguments, input, _) => { Check(arguments.SequenceEqual(new[] { AnyDeskTarget.DefaultAddress, "--with-password" }) && input == data.AnyDeskPassword); return Task.CompletedTask; },
+        (_, _) => throw new Exception("Must not touch a dialog"), () => { }, CancellationToken.None));
+});
+AsyncTest("Remember-login cancellation before launch cannot open or touch a dialog", async () =>
+{
+    using var stop = new CancellationTokenSource(); stop.Cancel(); var journal = new SessionJournal(); bool cancelled = false;
+    try
+    {
+        await AnyDeskSessionRequest.LaunchWithAuthenticationAsync(journal, AnyDeskTarget.DefaultAddress, data.AnyDeskPassword, true,
+            (_, _, _) => throw new Exception("Must not launch"), (_, _) => throw new Exception("Must not authenticate"), () => { }, stop.Token);
+    }
+    catch (OperationCanceledException) { cancelled = true; }
+    Check(cancelled && !journal.AnyDeskConnectionRequested && !journal.AnyDeskRememberLoginRequested);
+});
+AsyncTest("An empty AnyDesk destination skips remembered-login automation entirely", async () =>
+{
+    var journal = new SessionJournal();
+    Check(!await AnyDeskSessionRequest.LaunchWithAuthenticationAsync(journal, "", data.AnyDeskPassword, true,
+        (_, _, _) => throw new Exception("Must not launch"), (_, _) => throw new Exception("Must not authenticate"), () => { }, CancellationToken.None));
+});
+AsyncTest("Remember-login still validates passwords before creating any connection", async () =>
+{
+    bool rejected = false;
+    try
+    {
+        await AnyDeskSessionRequest.LaunchWithAuthenticationAsync(new SessionJournal(), AnyDeskTarget.DefaultAddress, "bad\npassword", true,
+            (_, _, _) => throw new Exception("Must not launch"), (_, _) => throw new Exception("Must not authenticate"), () => { }, CancellationToken.None);
+    }
+    catch (InvalidDataException) { rejected = true; }
+    Check(rejected);
 });
 AsyncTest("Editing only the AnyDesk password or remember option resets only its request", async () =>
 {

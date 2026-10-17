@@ -4,6 +4,27 @@ namespace PCBangSetup.App.Services;
 
 public static class AnyDeskSessionRequest
 {
+    public static async Task<bool> LaunchWithAuthenticationAsync(SessionJournal journal, string address, string password, bool remember,
+        Func<string[], string?, CancellationToken, Task> launch,
+        Func<Action<RememberLoginResult>, CancellationToken, Task<RememberLoginResult>> authenticate, Action checkpoint, CancellationToken token)
+    {
+        AnyDeskTarget.ValidatePassword(password);
+        // Show the fresh authentication dialog before sending its password when remembering login.
+        if (!await LaunchOnceAsync(journal, address, remember ? "" : password, launch, checkpoint, token)) return false;
+        if (remember)
+        {
+            void RememberCheckpoint(RememberLoginResult result)
+            {
+                journal.AnyDeskRememberLoginRequested = result != RememberLoginResult.NotFound;
+                journal.AnyDeskRememberLoginApplied = result == RememberLoginResult.Confirmed;
+                checkpoint();
+            }
+            var result = await authenticate(RememberCheckpoint, token);
+            RememberCheckpoint(result);
+        }
+        return true;
+    }
+
     public static bool LaunchOnce(SessionJournal journal, string address, Action<string[]> launch, Action checkpoint)
         => LaunchOnceAsync(journal, address, "", (arguments, _, _) => { launch(arguments); return Task.CompletedTask; }, checkpoint, CancellationToken.None).GetAwaiter().GetResult();
 
