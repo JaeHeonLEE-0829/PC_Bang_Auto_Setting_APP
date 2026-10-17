@@ -356,32 +356,64 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
 
     public async Task LoginAsync(bool google, Credentials credentials, Action checkpoint, CancellationToken token)
     {
-        await EnsureServiceTabAsync(google, token);
-        if (google) { await LoginGoogleAsync(credentials, checkpoint, token); return; }
+        if (google)
+        {
+            await EnsureServiceTabAsync(true, token);
+            await LoginGoogleAsync(credentials, checkpoint, token); return;
+        }
         const string key = "naver";
         int phase = journal.LoginPhases.GetValueOrDefault(key);
-        if (await VerifyLoginAsync(false, token, navigateToService: phase != 0)) return;
-        if (phase <= 0)
-        {
-            if (!await Task.Run(() => On("nid.naver.com"), token))
-                await NavigateAsync("https://nid.naver.com/nidlogin.login?mode=form&url=https%3A%2F%2Fchzzk.naver.com%2F", token);
-            journal.LoginPhases[key] = -1; checkpoint();
-            var user = await WaitForInputAsync(false, false, token);
-            var password = user == null ? null : await WaitForInputAsync(false, true, token);
-            if (user == null || password == null)
+        if (phase >= 2) await EnsureServiceTabAsync(false, token);
+        await NaverLoginFlow.RunAsync(phase, updated => { journal.LoginPhases[key] = updated; checkpoint(); },
+            PrepareNaverLoginAsync,
+            async (markSubmitted, ct) =>
             {
-                if (await VerifyLoginAsync(false, token)) return;
-                throw new UserActionRequiredException("네이버 아이디·비밀번호 입력란을 확인하지 못했습니다. 전용 Brave의 로그인 화면에서 ‘다시 확인’을 눌러 주세요. 비밀번호는 아직 제출하지 않았습니다.", loginInputPending: true);
-            }
-            await SubmitLoginFieldAsync(password, credentials.Password, "nid.naver.com", () =>
-            {
-                journal.LoginPhases[key] = 2; checkpoint();
-            }, token, user, credentials.UserName);
-            report?.Invoke("네이버 아이디·비밀번호를 자동 입력하고 로그인을 요청했습니다. 추가 인증이 표시되면 직접 완료해 주세요.");
-        }
-        if (await VerifyLoginAsync(false, token)) return;
-        throw new UserActionRequiredException("전용 Brave에서 로그인 결과를 확인하고 추가 인증이 표시되면 직접 완료해 주세요. 비밀번호를 반복 제출하지 않고 최대 10분 동안 완료를 자동 확인합니다. 비밀번호가 틀렸다면 ‘비밀번호·주소 수정’을 사용할 수 있습니다.");
+                var fields = await Task.Run(() =>
+                {
+                    if (!On("nid.naver.com")) throw new ElementNotAvailableException("Naver form redirected before submission.");
+                    var user = FindInput(false, false); var password = FindInput(false, true);
+                    if (user == null || password == null) throw new ElementNotAvailableException("Naver form was replaced before submission.");
+                    return (User: user, Password: password);
+                }, ct);
+                await SubmitLoginFieldAsync(fields.Password, credentials.Password, "nid.naver.com", markSubmitted, ct, fields.User, credentials.UserName);
+                report?.Invoke("네이버 아이디·비밀번호를 자동 입력하고 로그인을 요청했습니다. 추가 인증이 표시되면 직접 완료해 주세요.");
+            }, ct => VerifyLoginAsync(false, ct, allowFocus: false), token);
+        await VerifiedLoginCleanup.RunAsync(ct => DismissPasswordSavePromptAsync(ct), report, token);
     }
+
+    // Also used by the opt-in live entry probe. It never reads or submits credentials.
+    public async Task<NaverLoginPage> PrepareNaverLoginAsync(CancellationToken token)
+    {
+        report?.Invoke("치지직 화면과 로그인 상태를 확인하고 네이버 입력 화면을 자동으로 준비합니다.");
+        await EnsureServiceTabAsync(false, token);
+        return await NaverLoginPreparation.WaitAsync(ct => Task.Run(() =>
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                string address = Address(false);
+                if (BrowserDetection.IsServiceAddress(false, address))
+                {
+                    var controls = LoginControls(Root());
+                    if (BrowserDetection.HasLoginEvidence(false, address, controls)) return NaverLoginPage.Authenticated;
+                    return BrowserDetection.HasSignInAction(controls) ? NaverLoginPage.SignedOut : NaverLoginPage.Service;
+                }
+                if (BrowserDetection.IsAuthenticationAddress(false, address) && FindInput(false, false) != null && FindInput(false, true) != null)
+                    return NaverLoginPage.FormReady;
+            }
+            catch (Exception ex) when (ex is ElementNotAvailableException or COMException or InvalidOperationException or UserActionRequiredException)
+            { /* The initial CHZZK page and the Naver form replace their accessibility elements. */ }
+            return NaverLoginPage.Loading;
+        }, ct), async ct =>
+        {
+            report?.Invoke("네이버 로그인 화면으로 이동한 뒤 입력란이 준비될 때까지 자동 확인합니다.");
+            await NavigateAsync("https://nid.naver.com/nidlogin.login?mode=form&url=https%3A%2F%2Fchzzk.naver.com%2F", ct);
+        }, token);
+    }
+
+    private static BrowserControl[] LoginControls(AutomationElement root) => new[] { ControlType.Button, ControlType.Hyperlink, ControlType.MenuItem }
+        .SelectMany(type => Elements(root, type)).Where(InDocument).Where(e => e.Current.IsEnabled)
+        .Select(e => new BrowserControl(e.Current.Name, e.Current.AutomationId, e.Current.ClassName)).ToArray();
 
     private async Task LoginGoogleAsync(Credentials credentials, Action checkpoint, CancellationToken token)
     {
@@ -490,10 +522,7 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
                     var address = Address(allowFocus);
                     if (!BrowserDetection.IsServiceAddress(google, address)) return false;
                     var root = Root();
-                    var controls = new[] { ControlType.Button, ControlType.Hyperlink, ControlType.MenuItem }
-                        .SelectMany(type => Elements(root, type)).Where(InDocument)
-                        .Where(e => e.Current.IsEnabled)
-                        .Select(e => new BrowserControl(e.Current.Name, e.Current.AutomationId, e.Current.ClassName)).ToArray();
+                    var controls = LoginControls(root);
                     if (BrowserDetection.HasLoginEvidence(google, address, controls))
                     {
                         return true;
@@ -528,6 +557,8 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
             }
             catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException)
             { /* Redirects and dynamically replaced account menus can invalidate a UIA snapshot. */ }
+            catch (UserActionRequiredException) when (!allowFocus)
+            { /* A passive probe may observe the address bar between page replacements. */ }
             if (attempt < 7) await Task.Delay(500, token);
         }
         return false;

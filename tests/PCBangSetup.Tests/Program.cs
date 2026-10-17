@@ -9,6 +9,29 @@ using PCBangSetup.Core;
 
 if (args.Length == 2 && args[0] == "--probe-progress-overlay") return await ProgressOverlayProbe.RunAsync(args[1]);
 
+if (args.Length == 1 && args[0] == "--probe-chzzk-entry")
+{
+    var localRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PCBangSetup");
+    var localStore = new JournalStore(Path.Combine(localRoot, "Sessions"), WindowsSecurity.JournalKey(localRoot));
+    var journal = new SessionJournal { BraveExecutable = ProcessTools.FindBrave() ?? throw new InvalidOperationException("Brave is not installed.") };
+    WindowsSecurity.VerifyPublisher(journal.BraveExecutable, true); localStore.Save(journal);
+    using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+    try
+    {
+        var browser = new BrowserAutomation(journal, localStore, Console.WriteLine);
+        await browser.StartAsync(stop.Token);
+        var page = await browser.PrepareNaverLoginAsync(stop.Token);
+        Console.WriteLine($"Fresh CHZZK entry: {page}; credentialsSubmitted=False; manualRetry=False");
+        return page == NaverLoginPage.FormReady ? 0 : 1;
+    }
+    finally
+    {
+        // Only this newly created, credential-free probe session is removed.
+        var errors = await new SetupCoordinator(localStore).CleanupAsync([journal]);
+        Console.WriteLine("Entry probe cleanup succeeded=" + (errors.Count == 0));
+    }
+}
+
 if (args.Length == 2 && args[0] == "--stdin-probe")
 {
     Console.InputEncoding = new UTF8Encoding(false);
@@ -817,6 +840,102 @@ Test("Login fields use associated labels and never confuse emailed OTPs with ema
     Check(!BrowserDetection.IsUserInput(true, "Email", "otp", false));
     Check(!BrowserDetection.IsUserInput(true, "", "", false));
 });
+AsyncTest("Naver entry waits through the old service URL and opens the login form only once", async () =>
+{
+    var pages = new Queue<NaverLoginPage>([NaverLoginPage.Loading, NaverLoginPage.SignedOut,
+        NaverLoginPage.Service, NaverLoginPage.Service, NaverLoginPage.Loading, NaverLoginPage.FormReady]);
+    int opens = 0;
+    var result = await NaverLoginPreparation.WaitAsync(_ => Task.FromResult(pages.Dequeue()),
+        _ => { opens++; return Task.CompletedTask; }, CancellationToken.None,
+        TimeSpan.FromSeconds(1), TimeSpan.FromMilliseconds(1));
+    Check(result == NaverLoginPage.FormReady && opens == 1 && pages.Count == 0);
+});
+AsyncTest("Delayed CHZZK account controls avoid both login navigation and credential submission", async () =>
+{
+    int probes = 0;
+    var result = await NaverLoginPreparation.WaitAsync(_ => Task.FromResult(++probes < 4 ? NaverLoginPage.Service : NaverLoginPage.Authenticated),
+        _ => throw new Exception("An existing login must not be navigated away"), CancellationToken.None,
+        TimeSpan.FromSeconds(1), TimeSpan.FromMilliseconds(1));
+    Check(result == NaverLoginPage.Authenticated && probes == 4);
+});
+AsyncTest("A CHZZK page with no usable header proceeds to the official form after bounded preparation", async () =>
+{
+    int probes = 0, opens = 0;
+    var result = await NaverLoginPreparation.WaitAsync(_ => Task.FromResult(++probes <= 6 ? NaverLoginPage.Service : NaverLoginPage.FormReady),
+        _ => { opens++; return Task.CompletedTask; }, CancellationToken.None,
+        TimeSpan.FromSeconds(1), TimeSpan.FromMilliseconds(1));
+    Check(result == NaverLoginPage.FormReady && opens == 1 && probes == 7);
+});
+AsyncTest("An unknown Naver entry neither navigates nor invents a form when its wait expires", async () =>
+{
+    var result = await NaverLoginPreparation.WaitAsync(_ => Task.FromResult(NaverLoginPage.Loading),
+        _ => throw new Exception("Unknown pages must not be navigated"), CancellationToken.None,
+        TimeSpan.FromMilliseconds(25), TimeSpan.FromMilliseconds(1));
+    Check(result == NaverLoginPage.Loading);
+});
+AsyncTest("Naver submits only after both form fields are ready and checkpoints before Enter", async () =>
+{
+    var phases = new List<int>(); int submissions = 0;
+    await NaverLoginFlow.RunAsync(0, phases.Add, _ => Task.FromResult(NaverLoginPage.FormReady),
+        (mark, _) => { Check(phases.SequenceEqual(new[] { -1 })); mark(); Check(phases.Last() == 2); submissions++; return Task.CompletedTask; },
+        _ => Task.FromResult(true), CancellationToken.None);
+    Check(submissions == 1 && phases.SequenceEqual(new[] { -1, 2 }));
+});
+AsyncTest("Missing Naver input stays in preparation rather than claiming two-factor authentication", async () =>
+{
+    int phase = 0;
+    try
+    {
+        await NaverLoginFlow.RunAsync(phase, n => phase = n, _ => Task.FromResult(NaverLoginPage.Loading),
+            (_, _) => throw new Exception("Must not submit"), _ => throw new Exception("Must not enter challenge checking"), CancellationToken.None);
+    }
+    catch (UserActionRequiredException ex) { Check(ex.LoginInputPending && phase == -1); return; }
+    throw new Exception("An unprepared form was treated as completed");
+});
+AsyncTest("An authenticated CHZZK entry returns without sending credentials", async () =>
+{
+    await NaverLoginFlow.RunAsync(-1, _ => { }, _ => Task.FromResult(NaverLoginPage.Authenticated),
+        (_, _) => throw new Exception("Must not submit"), _ => throw new Exception("Already proved the account controls"), CancellationToken.None);
+});
+AsyncTest("Recovered Naver challenges never reopen a login form or repeat a password", async () =>
+{
+    for (int attempt = 0; attempt < 2; attempt++)
+    {
+        try
+        {
+            await NaverLoginFlow.RunAsync(2, _ => throw new Exception("Do not reset submission history"),
+                _ => throw new Exception("Do not navigate during 2FA"), (_, _) => throw new Exception("Do not submit again"),
+                _ => Task.FromResult(false), CancellationToken.None);
+        }
+        catch (UserActionRequiredException ex) { Check(!ex.LoginInputPending); continue; }
+        throw new Exception("An unverified challenge was completed");
+    }
+});
+AsyncTest("A Naver submission interrupted after its checkpoint cannot submit again on retry", async () =>
+{
+    int phase = 0, submissions = 0;
+    try
+    {
+        await NaverLoginFlow.RunAsync(phase, n => phase = n, _ => Task.FromResult(NaverLoginPage.FormReady),
+            (mark, _) => { mark(); submissions++; throw new System.Windows.Automation.ElementNotAvailableException(); },
+            _ => Task.FromResult(false), CancellationToken.None);
+    }
+    catch (System.Windows.Automation.ElementNotAvailableException) { Check(phase == 2); }
+    await NaverLoginFlow.RunAsync(phase, _ => throw new Exception("Do not clear history"),
+        _ => throw new Exception("Do not reopen form"), (_, _) => throw new Exception("Do not submit again"), _ => Task.FromResult(true), CancellationToken.None);
+    Check(submissions == 1);
+});
+AsyncTest("Cancellation while preparing Naver prevents any credential submission", async () =>
+{
+    using var stop = new CancellationTokenSource(); bool cancelled = false;
+    try
+    {
+        await NaverLoginFlow.RunAsync(0, _ => { }, _ => { stop.Cancel(); return Task.FromResult(NaverLoginPage.FormReady); },
+            (_, _) => throw new Exception("Must not submit after cancellation"), _ => Task.FromResult(false), stop.Token);
+    }
+    catch (OperationCanceledException) { cancelled = true; }
+    Check(cancelled);
+});
 AsyncTest("A missing Google email input never submits a password or claims a second-factor stage", async () =>
 {
     int phase = -1, passwordCalls = 0;
@@ -1101,6 +1220,33 @@ AsyncTest("A replaced login element is retried without a failed badge or another
     await engine.RunAsync(data, false, deadline.Token);
     Check(engine.Journal!.Steps["naver"] == StepState.Completed && failures.Count == 0);
     Check(submissions == 1 && probes == 2 && store.Load(engine.Journal.Id).LoginPhases["naver"] == 2);
+});
+AsyncTest("CHZZK entry screen replacements automatically resume input without a manual retry", async () =>
+{
+    int calls = 0, submissions = 0, manualWaits = 0; SetupCoordinator? engine = null;
+    engine = new SetupCoordinator(Store(Area()), (id, _, _, _) =>
+    {
+        if (id == "naver")
+        {
+            calls++; engine!.Journal!.LoginPhases[id] = -1;
+            if (calls <= 3) throw new System.Windows.Automation.ElementNotAvailableException("Synthetic initial CHZZK replacement");
+            engine.Journal.LoginPhases[id] = 2; submissions++;
+        }
+        return Task.CompletedTask;
+    });
+    engine.WaitingChanged += waiting => { if (waiting) manualWaits++; };
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+    await engine.RunAsync(data, false, deadline.Token);
+    Check(engine.Journal!.Steps["naver"] == StepState.Completed && calls == 4 && submissions == 1 && manualWaits == 0);
+});
+AsyncTest("Persistent CHZZK replacements stop automatic input recovery after three retries", async () =>
+{
+    int calls = 0; using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+    var engine = new SetupCoordinator(Store(Area()), (id, _, _, _) =>
+    { if (id == "naver") { calls++; throw new System.Windows.Automation.ElementNotAvailableException(); } return Task.CompletedTask; });
+    engine.WaitingChanged += waiting => { if (waiting) stop.Cancel(); };
+    await engine.RunAsync(data, false, stop.Token);
+    Check(calls == 4 && engine.Journal!.Steps["naver"] == StepState.Cancelled);
 });
 AsyncTest("A login redirect during the step pauses and verifies without resubmitting credentials", async () =>
 {

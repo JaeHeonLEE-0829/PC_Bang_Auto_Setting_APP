@@ -143,6 +143,10 @@ public static class BrowserDetection
             (uri.IdnHost.StartsWith("www.", StringComparison.OrdinalIgnoreCase) && host.Equals(uri.IdnHost[4..], StringComparison.OrdinalIgnoreCase));
     }
 
+    public static bool HasSignInAction(IEnumerable<BrowserControl> controls) => controls.Any(control =>
+        Regex.IsMatch(Regex.Replace(control.Name, @"\s+", " ").Trim(),
+            "^(로그인|로그인하기|로그인 하기|로그인하세요|Log in|Sign in)$", RegexOptions.IgnoreCase));
+
     public static bool HasLoginEvidence(bool google, string address, IEnumerable<BrowserControl> controls)
     {
         if (!IsServiceAddress(google, address)) return false;
@@ -150,7 +154,7 @@ public static class BrowserDetection
         static string Normalize(string text) => Regex.Replace(text, @"\s+", " ").Trim();
         bool Match(string pattern) => observed.Any(control => Regex.IsMatch(Normalize(control.Name), pattern, RegexOptions.IgnoreCase));
         // A visible sign-in action contradicts an account icon; never use page titles or channel avatars.
-        if (Match("^(로그인|로그인하기|로그인 하기|로그인하세요|Log in|Sign in)$")) return false;
+        if (HasSignInAction(observed)) return false;
         if (Match("^(로그아웃|Log out|Sign out)$")) return true;
         if (google)
             return Match("^(Google 계정:|Google Account:)") ||

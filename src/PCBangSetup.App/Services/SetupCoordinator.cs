@@ -181,11 +181,21 @@ public sealed class SetupCoordinator
 
     private async Task RunStepWithLoginScreenRecoveryAsync(string id, VaultData vault, bool resume, CancellationToken token)
     {
-        try { await RunStepAsync(id, vault, resume, token); }
-        catch (System.Windows.Automation.ElementNotAvailableException) when (id is "naver" or "google")
+        for (int attempt = 0; ; attempt++)
         {
-            throw new UserActionRequiredException("로그인 화면이 전환되어 현재 상태를 다시 확인하고 있습니다. 로그인 실패로 판정하지 않았습니다. 전용 Brave에서 필요한 인증만 완료해 주세요.",
-                loginInputPending: Journal!.LoginPhases.GetValueOrDefault(id) < 2);
+            try { await RunStepAsync(id, vault, resume, token); return; }
+            catch (System.Windows.Automation.ElementNotAvailableException) when (id is "naver" or "google")
+            {
+                bool inputPending = Journal!.LoginPhases.GetValueOrDefault(id) < 2;
+                if (id == "naver" && inputPending && attempt < 3)
+                {
+                    Update(id, StepState.Running, "치지직·네이버 화면이 전환되어 입력 준비를 자동으로 다시 확인합니다. 비밀번호는 아직 제출하지 않았습니다.");
+                    await Task.Delay(500, token);
+                    continue;
+                }
+                throw new UserActionRequiredException("로그인 화면이 전환되어 현재 상태를 다시 확인하고 있습니다. 로그인 실패로 판정하지 않았습니다. 전용 Brave에서 필요한 인증만 완료해 주세요.",
+                    loginInputPending: inputPending);
+            }
         }
     }
 
