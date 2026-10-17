@@ -103,6 +103,13 @@ public sealed class SetupCoordinator
 
     public bool ConfirmLogin() => WaitingStepId is "naver" or "google" && continuation?.TrySetResult(Continuation.ConfirmLogin) == true;
 
+    public void QueueAnyDeskReconnect()
+    {
+        if (Journal == null || Journal.Cleaned || continuation != null) throw new SetupException("진행 중인 세팅을 마친 뒤 AnyDesk 다시 연결을 눌러 주세요.");
+        Journal.AnyDeskConnectionRequested = false; Journal.AnyDeskRememberLoginApplied = false;
+        Update("anydesk", StepState.Pending, "사용자가 AnyDesk 다시 연결을 요청했습니다. 기존 연결을 종료하지 않고 새 연결 요청을 준비합니다.");
+    }
+
     public void RetrySkippedSteps()
     {
         if (Journal == null || Journal.Cleaned) return;
@@ -185,7 +192,13 @@ public sealed class SetupCoordinator
                 var credentials = id == "google" ? vault.Google : vault.Naver;
                 if (!credentials.IsConfigured) { Update(id, StepState.Skipped, "보관함에 계정이 등록되지 않았습니다."); break; }
                 await browser!.LoginAsync(id == "google", credentials, () => store.Save(Journal!), token); break;
-            case "anydesk": await PrepareAnyDeskAsync(vault.AnyDeskAddress, vault.AnyDeskPassword, vault.AnyDeskRememberLogin, token); break;
+            case "anydesk":
+                await PrepareAnyDeskAsync(vault.AnyDeskAddress, vault.AnyDeskPassword, vault.AnyDeskRememberLogin, token);
+                Update(id, StepState.Completed, !Journal!.AnyDeskConnectionRequested ? "AnyDesk 준비 완료 · 자동 연결 사용 안 함"
+                    : vault.AnyDeskRememberLogin && !Journal.AnyDeskRememberLoginApplied ? "연결 요청 완료 · 자동 로그인 체크는 확인되지 않았습니다."
+                    : Journal.AnyDeskRememberLoginApplied ? "연결 요청과 자동 로그인 체크를 확인했습니다."
+                    : vault.AnyDeskPassword.Length > 0 ? "접속 비밀번호 자동 전달 · 연결 요청 완료" : "연결 요청 완료 · 필요한 인증은 AnyDesk에서 직접 진행해 주세요.");
+                break;
         }
     }
 

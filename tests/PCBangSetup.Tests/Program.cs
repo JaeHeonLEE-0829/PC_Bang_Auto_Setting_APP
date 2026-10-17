@@ -171,6 +171,26 @@ AsyncTest("Vault revisions requeue changed AnyDesk settings even without an open
     Check(calls.SequenceEqual(new[] { "anydesk" }));
     Check(!engine.Journal.AnyDeskConnectionRequested && !engine.Journal.AnyDeskRememberLoginApplied);
 });
+AsyncTest("Explicit AnyDesk reconnect requeues only that step and preserves completed logins", async () =>
+{
+    var calls = new List<string>();
+    var engine = new SetupCoordinator(Store(Area()), (id, _, _, _) => { calls.Add(id); return Task.CompletedTask; });
+    await engine.RunAsync(data, false, CancellationToken.None);
+    engine.Journal!.AnyDeskConnectionRequested = true; engine.Journal.AnyDeskRememberLoginApplied = true;
+    calls.Clear(); engine.QueueAnyDeskReconnect();
+    Check(!engine.Journal.AnyDeskConnectionRequested && !engine.Journal.AnyDeskRememberLoginApplied);
+    Check(engine.Journal.Steps["anydesk"] == StepState.Pending && engine.Journal.Steps["google"] == StepState.Completed);
+    await engine.RunAsync(data, true, CancellationToken.None);
+    Check(calls.SequenceEqual(new[] { "anydesk" }));
+});
+AsyncTest("AnyDesk reconnect cannot target an absent or cleaned session", async () =>
+{
+    var engine = new SetupCoordinator(Store(Area()), (_, _, _, _) => Task.CompletedTask);
+    Throws<SetupException>(engine.QueueAnyDeskReconnect);
+    await engine.RunAsync(data, false, CancellationToken.None);
+    engine.Journal!.Cleaned = true;
+    Throws<SetupException>(engine.QueueAnyDeskReconnect);
+});
 Test("Only a complete native password save prompt is eligible for dismissal", () =>
 {
     Check(BrowserDetection.HasPasswordSavePrompt([new("비밀번호를 저장하시겠습니까?"), new("저장", Button: true), new("사용 안함", Button: true)]));

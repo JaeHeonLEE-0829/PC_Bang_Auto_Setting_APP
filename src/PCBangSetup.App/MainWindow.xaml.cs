@@ -100,6 +100,7 @@ public partial class MainWindow : Window
         bool active = coordinator.Journal is { Cleaned: false };
         StartButton.IsEnabled = !busy && vault != null && recovered.Count == 0 && !active;
         RetryButton.IsEnabled = !busy && vault != null && active && Steps.Any(s => s.State is StepState.Pending or StepState.Failed or StepState.Cancelled or StepState.Skipped);
+        AnyDeskReconnectButton.IsEnabled = !busy && vault != null && active && AnyDeskTarget.Normalize(vault.AnyDeskAddress).Length > 0;
         CleanupButton.IsEnabled = !busy && (active || recovered.Count > 0);
         OpenVaultButton.IsEnabled = NewVaultButton.IsEnabled = !busy && !active;
         ExportButton.IsEnabled = !busy && encryptedVault != null;
@@ -236,6 +237,12 @@ public partial class MainWindow : Window
         if (busy || vault == null) return;
         coordinator.RetrySkippedSteps();
         await RunSetup(true);
+    }
+    private async void ReconnectAnyDesk(object sender, RoutedEventArgs e)
+    {
+        if (busy || vault == null) return;
+        try { coordinator.QueueAnyDeskReconnect(); await RunSetup(true); }
+        catch (Exception ex) { AppendLog(SetupCoordinator.SafeMessage(ex)); RefreshButtons(); }
     }
     private async void ResumeSetup(object sender, RoutedEventArgs e)
     {
