@@ -5,6 +5,59 @@ namespace PCBangSetup.App.Services;
 
 public sealed partial class BrowserAutomation
 {
+    public Task<string> SettingsDiagnosticAsync(CancellationToken token) => Task.Run(() =>
+    {
+        token.ThrowIfCancellationRequested();
+        string address = ReadValue(AddressBar());
+        if (!BrowserSettingsRules.IsSettingsAddress(address))
+        {
+            string hint = Uri.TryCreate(address, UriKind.Absolute, out var location) && location.Scheme is "brave" or "chrome" && location.Host == "settings"
+                ? $"internal-settings; recognizedPath=False; hasQuery={location.Query.Length > 0}; hasFragment={location.Fragment.Length > 0}"
+                : $"not-recognized; length={address.Length}";
+            return "Settings diagnostic stopped: " + hint;
+        }
+        var output = new List<string> { "Settings page verified: " + new Uri(address).AbsolutePath + "; credential fields are not read." };
+        foreach (var type in new[] { ControlType.Button, ControlType.CheckBox, ControlType.Text, ControlType.RadioButton, ControlType.Edit, ControlType.Group })
+            foreach (var element in Elements(Root(), type, visibleOnly: false).Where(e => BrowserSettingsRules.IsHomeToggle(e.Current.Name)))
+            {
+                object value = element.GetCurrentPropertyValue(TogglePattern.ToggleStateProperty, true);
+                string state = value is ToggleState toggle ? toggle.ToString() : "unavailable";
+                output.Add($"Home label: type={type.ProgrammaticName}; inDocument={InDocument(element)}; enabled={element.Current.IsEnabled}; state={state}; patterns={string.Join(',', element.GetSupportedPatterns().Select(p => p.ProgrammaticName))}");
+                var children = element.FindAll(TreeScope.Descendants, Condition.TrueCondition).Cast<AutomationElement>().Take(20);
+                foreach (var child in children)
+                {
+                    object childValue = child.GetCurrentPropertyValue(TogglePattern.ToggleStateProperty, true);
+                    string childState = childValue is ToggleState childToggle ? childToggle.ToString() : "unavailable";
+                    string label = child.Current.Name.Trim() switch { "사용 중지됨" => "disabled-status", "사용 중" => "enabled-status", "새 탭 페이지" => "new-tab-status", "" => "empty", _ => "other-redacted" };
+                    output.Add($"Home child: type={child.Current.ControlType.ProgrammaticName}; label={label}; visible={!child.Current.IsOffscreen}; state={childState}; patterns={string.Join(',', child.GetSupportedPatterns().Select(p => p.ProgrammaticName))}");
+                }
+            }
+        foreach (var radio in Elements(Root(), ControlType.RadioButton, visibleOnly: false).Where(InDocument))
+        {
+            int edits = Elements(radio, ControlType.Edit, visibleOnly: false).Count();
+            string label = BrowserSettingsRules.IsHomeRadio(radio.Current.AutomationId, radio.Current.Name) ? "custom-home" : radio.Current.Name.Trim() is "새 탭 페이지" ? "new-tab" : "other-redacted";
+            output.Add($"Radio: label={label}; edits={edits}; selected={RadioSelected(radio)}; patterns={string.Join(',', radio.GetSupportedPatterns().Select(p => p.ProgrammaticName))}");
+        }
+        foreach (var input in Elements(Root(), ControlType.Edit, visibleOnly: false).Where(e => InDocument(e) && !e.Current.IsPassword))
+        {
+            bool homeLabel = BrowserSettingsRules.IsHomeInput(input.Current.AutomationId, input.Current.Name, input.Current.LabeledBy?.Current.Name ?? "");
+            output.Add($"Edit: homeLabel={homeLabel}; googleHome={homeLabel && BrowserSettingsRules.IsGoogleHome(ReadValue(input))}; visible={!input.Current.IsOffscreen}; enabled={input.Current.IsEnabled}; patterns={string.Join(',', input.GetSupportedPatterns().Select(p => p.ProgrammaticName))}");
+            if (!BrowserSettingsRules.IsHomeInput(input.Current.AutomationId, input.Current.Name, input.Current.LabeledBy?.Current.Name ?? "")) continue;
+            var parent = TreeWalker.ControlViewWalker.GetParent(input);
+            for (int depth = 0; parent != null && depth < 5; depth++, parent = TreeWalker.ControlViewWalker.GetParent(parent))
+            {
+                output.Add($"Home edit ancestor: depth={depth}; type={parent.Current.ControlType.ProgrammaticName}; radios={Elements(parent, ControlType.RadioButton, visibleOnly: false).Count()}; edits={Elements(parent, ControlType.Edit, visibleOnly: false).Count()}");
+                if (parent.Current.ControlType == ControlType.Document) break;
+            }
+        }
+        output.Add($"Resolved home: toggle={HomeToggle() is { } resolvedToggle && ToggleOn(resolvedToggle)}; radio={HomeRadio() is { } resolvedRadio && RadioSelected(resolvedRadio)}; input={HomeInput() is { } resolvedInput && BrowserSettingsRules.IsGoogleHome(ReadValue(resolvedInput))}");
+        foreach (var combo in Elements(Root(), ControlType.ComboBox, visibleOnly: false).Where(InDocument))
+            output.Add($"Search combo: normalLabel={BrowserSettingsRules.IsNormalSearchCombo(combo.Current.Name)}; googleSelected={ComboIsGoogle(combo)}; patterns={string.Join(',', combo.GetSupportedPatterns().Select(p => p.ProgrammaticName))}");
+        output.Add($"Google radio found={GoogleRadio() != null}");
+        output.Add($"Search dialog: cancel={SettingsControl(ControlType.Button, e => e.Current.AutomationId == "cancelButton" || e.Current.Name.Trim() is "취소" or "Cancel") != null}; save={SettingsControl(ControlType.Button, e => e.Current.AutomationId == "setAsDefaultButton" || e.Current.Name.Trim() is "기본값으로 설정" or "기본으로 설정" or "Set as default") != null}");
+        return string.Join(Environment.NewLine, output);
+    }, token);
+
     private string CurrentTabAddress()
     {
         string raw = ReadValue(AddressBar());
@@ -19,6 +72,17 @@ public sealed partial class BrowserAutomation
 
     private async Task SettingsPageAsync(string page, CancellationToken token)
     {
+        // The WebUI search dialog traps focus; close its own Cancel control before
+        // navigating so subsequent key input cannot be captured by the modal.
+        if (await Task.Run(() => BrowserSettingsRules.IsSettingsAddress(ReadValue(AddressBar()), "/search/defaultSearch"), token))
+        {
+            await Task.Run(() =>
+            {
+                var cancel = SettingsControl(ControlType.Button, e => e.Current.AutomationId == "cancelButton" || e.Current.Name.Trim() is "취소" or "Cancel");
+                if (cancel != null) ActivateSettingsButton(cancel, "/search/defaultSearch", token);
+            }, token);
+            await Task.Delay(250, token);
+        }
         await NavigateAsync("brave://settings" + page, token);
         for (int attempt = 0; attempt < 16; attempt++)
         {
@@ -58,7 +122,13 @@ public sealed partial class BrowserAutomation
         if (RadioSelected(radio)) return;
         if (!radio.Current.IsEnabled || !radio.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var pattern))
             throw new UserActionRequiredException("Brave 설정 항목을 자동 선택할 수 없습니다. 해당 설정을 직접 선택한 뒤 다시 확인해 주세요.");
-        ((SelectionItemPattern)pattern).Select();
+        if (radio.Current.ControlType == ControlType.RadioButton)
+        {
+            // UIA Select can return without Chromium dispatching the setting's change event.
+            // Activate this observed radio natively, then let the flow reload and verify persistence.
+            Focus(radio); RequireSettings(page); token.ThrowIfCancellationRequested(); Press(0x20);
+        }
+        else ((SelectionItemPattern)pattern).Select();
     }
 
     private void ActivateSettingsButton(AutomationElement button, string page, CancellationToken token)
@@ -68,19 +138,53 @@ public sealed partial class BrowserAutomation
         Focus(button); RequireSettings(page); token.ThrowIfCancellationRequested(); Press(0x20);
     }
 
-    private AutomationElement? HomeRadio() => SettingsControl(ControlType.RadioButton,
+    private AutomationElement? LabelledHomeRadio() => SettingsControl(ControlType.RadioButton,
         e => BrowserSettingsRules.IsHomeRadio(e.Current.AutomationId, e.Current.Name));
-    // Chromium exposes ARIA switches as UIA Button, older controls may be CheckBox.
-    // Require the exact home label and a readable TogglePattern for either kind.
-    private AutomationElement? HomeToggle() => new[] { ControlType.Button, ControlType.CheckBox }
-        .Select(type => SettingsControl(type, e => BrowserSettingsRules.IsHomeToggle(e.Current.Name) &&
-            e.TryGetCurrentPattern(TogglePattern.Pattern, out _))).FirstOrDefault(e => e != null);
+    private AutomationElement? HomeRadio()
+    {
+        var labelled = LabelledHomeRadio();
+        if (labelled != null) return labelled;
+        var input = HomeInput();
+        if (input == null) return null;
+        var parent = TreeWalker.ControlViewWalker.GetParent(input);
+        for (int depth = 0; parent != null && depth < 5; depth++, parent = TreeWalker.ControlViewWalker.GetParent(parent))
+        {
+            if (parent.Current.ControlType == ControlType.Document) break;
+            var radios = Elements(parent, ControlType.RadioButton, visibleOnly: false).ToArray();
+            var inputs = Elements(parent, ControlType.Edit, visibleOnly: false).ToArray();
+            int homeInputs = inputs.Count(e => !e.Current.IsPassword && BrowserSettingsRules.IsHomeInput(e.Current.AutomationId, e.Current.Name, e.Current.LabeledBy?.Current.Name ?? ""));
+            if (BrowserSettingsRules.CanAssociateHomeChoice(radios.Length, homeInputs, inputs.Length)) return radios[0];
+            if (radios.Length > 1) break;
+        }
+        return null;
+    }
+    // Chromium can label a surrounding Group and expose its actual switch unnamed.
+    // Associate only the single readable switch in that exact home-button group.
+    private AutomationElement? HomeToggle()
+    {
+        var root = Root(); var matches = new List<AutomationElement>();
+        foreach (var type in new[] { ControlType.Button, ControlType.CheckBox })
+            matches.AddRange(Elements(root, type, visibleOnly: false).Where(e => InDocument(e) &&
+                BrowserSettingsRules.IsHomeToggle(e.Current.Name) && e.TryGetCurrentPattern(TogglePattern.Pattern, out _)));
+        foreach (var group in Elements(root, ControlType.Group, visibleOnly: false).Where(e => InDocument(e) && BrowserSettingsRules.IsHomeToggle(e.Current.Name)))
+        {
+            var toggles = group.FindAll(TreeScope.Descendants, new OrCondition(
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.CheckBox)))
+                .Cast<AutomationElement>().Where(e => e.TryGetCurrentPattern(TogglePattern.Pattern, out _)).ToArray();
+            if (toggles.Length == 1 && BrowserSettingsRules.IsHomeToggle(toggles[0].Current.Name, group.Current.Name, toggles.Length)) matches.Add(toggles[0]);
+        }
+        var unique = matches.DistinctBy(e => string.Join(':', e.GetRuntimeId())).ToArray();
+        return unique.Length == 1 ? unique[0] : null;
+    }
     private AutomationElement? HomeInput()
     {
-        var radio = HomeRadio();
+        var labelled = Elements(Root(), ControlType.Edit, visibleOnly: false).Where(e => InDocument(e) && !e.Current.IsPassword &&
+            BrowserSettingsRules.IsHomeInput(e.Current.AutomationId, e.Current.Name, e.Current.LabeledBy?.Current.Name ?? "")).ToArray();
+        if (labelled.Length > 0) return labelled.Length == 1 ? labelled[0] : null;
+        var radio = LabelledHomeRadio();
         var nested = radio == null ? null : Elements(radio, ControlType.Edit, visibleOnly: false).FirstOrDefault(e => !e.Current.IsPassword);
-        return nested ?? SettingsControl(ControlType.Edit, e => !e.Current.IsPassword &&
-            BrowserSettingsRules.IsHomeInput(e.Current.AutomationId, e.Current.Name, e.Current.LabeledBy?.Current.Name ?? ""));
+        return nested;
     }
 
     private async Task<bool> ReadGoogleHomeAsync(CancellationToken token)
@@ -107,8 +211,7 @@ public sealed partial class BrowserAutomation
             if (((TogglePattern)pattern).Current.ToggleState == ToggleState.Off)
             { token.ThrowIfCancellationRequested(); ((TogglePattern)pattern).Toggle(); }
         }, token);
-        var radio = await WaitSettingsControlAsync(ControlType.RadioButton,
-            e => BrowserSettingsRules.IsHomeRadio(e.Current.AutomationId, e.Current.Name), token)
+        var radio = await WaitSettingsControlAsync(HomeRadio, token)
             ?? throw new UserActionRequiredException("Brave의 맞춤 홈페이지 항목을 확인하지 못했습니다.");
         await Task.Run(() => SelectSettingsRadio(radio, "/appearance", token), token);
         await Task.Delay(200, token);
@@ -123,7 +226,27 @@ public sealed partial class BrowserAutomation
         await Task.Delay(350, token);
     }
 
-    private AutomationElement? GoogleRadio() => SettingsControl(ControlType.RadioButton, e => BrowserSettingsRules.IsGoogleChoice(e.Current.Name));
+    private AutomationElement? GoogleRadio()
+    {
+        var direct = SettingsControl(ControlType.RadioButton, e => BrowserSettingsRules.IsGoogleChoice(e.Current.Name) ||
+            BrowserSettingsRules.IsGoogleChoice(e.Current.LabeledBy?.Current.Name ?? ""));
+        if (direct != null) return direct;
+        var matches = new List<AutomationElement>();
+        foreach (var type in new[] { ControlType.Group, ControlType.Text })
+            foreach (var label in Elements(Root(), type, visibleOnly: false).Where(e => InDocument(e) && BrowserSettingsRules.IsGoogleChoice(e.Current.Name)))
+            {
+                var parent = type == ControlType.Group ? label : TreeWalker.ControlViewWalker.GetParent(label);
+                for (int depth = 0; parent != null && depth < 5; depth++, parent = TreeWalker.ControlViewWalker.GetParent(parent))
+                {
+                    if (parent.Current.ControlType == ControlType.Document) break;
+                    var radios = Elements(parent, ControlType.RadioButton, visibleOnly: false).ToArray();
+                    if (radios.Length == 1) { matches.Add(radios[0]); break; }
+                    if (radios.Length > 1) break;
+                }
+            }
+        var unique = matches.DistinctBy(e => string.Join(':', e.GetRuntimeId())).ToArray();
+        return unique.Length == 1 ? unique[0] : null;
+    }
     private AutomationElement? NormalSearchCombo() => SettingsControl(ControlType.ComboBox, e => BrowserSettingsRules.IsNormalSearchCombo(e.Current.Name));
     private static bool ComboIsGoogle(AutomationElement combo) => combo.TryGetCurrentPattern(SelectionPattern.Pattern, out var pattern)
         && ((SelectionPattern)pattern).Current.GetSelection() is { Length: 1 } selected && BrowserSettingsRules.IsGoogleChoice(selected[0].Current.Name);
@@ -131,8 +254,12 @@ public sealed partial class BrowserAutomation
     private async Task<bool> OpenSearchChoiceAsync(CancellationToken token)
     {
         await NavigateAsync("brave://settings/search/defaultSearch", token);
-        if (await Task.Run(() => BrowserSettingsRules.IsSettingsAddress(ReadValue(AddressBar()), "/search/defaultSearch"), token) &&
-            await WaitSettingsControlAsync(ControlType.RadioButton, e => BrowserSettingsRules.IsGoogleChoice(e.Current.Name), token) != null) return true;
+        for (int attempt = 0; attempt < 24; attempt++)
+        {
+            token.ThrowIfCancellationRequested();
+            if (await Task.Run(() => BrowserSettingsRules.IsSettingsAddress(ReadValue(AddressBar()), "/search/defaultSearch") && GoogleRadio() != null, token)) return true;
+            await Task.Delay(250, token);
+        }
         // Older Brave versions expose the normal-window provider as a combo box.
         await SettingsPageAsync("/search", token);
         await WaitSettingsControlAsync(ControlType.ComboBox, e => BrowserSettingsRules.IsNormalSearchCombo(e.Current.Name), token);

@@ -17,6 +17,9 @@ public static class BrowserSettingsRules
     public static bool IsGoogleHome(string value) => value is "https://www.google.com" or GoogleHome;
     public static bool IsGoogleChoice(string name) => name.Trim().Equals("Google", StringComparison.OrdinalIgnoreCase);
     public static bool IsHomeToggle(string name) => Regex.IsMatch(name.Trim(), "^(홈 버튼 표시|홈버튼 표시|Show home button)(\\s|$)", RegexOptions.IgnoreCase);
+    public static bool IsHomeToggle(string name, string groupName, int groupToggles) =>
+        IsHomeToggle(name) || (groupToggles == 1 && IsHomeToggle(groupName));
+    public static bool CanAssociateHomeChoice(int radios, int homeInputs, int allInputs) => radios == 1 && homeInputs == 1 && allInputs == 1;
     public static bool IsHomeRadio(string id, string name) => id == "custom-input" ||
         Regex.IsMatch(name.Trim(), "^(맞춤 웹 주소 입력|사용자 지정 웹 주소 입력|Enter custom web address)(\\s|$)", RegexOptions.IgnoreCase);
     public static bool IsHomeInput(string id, string name, string label) => id == "customHomePage" ||

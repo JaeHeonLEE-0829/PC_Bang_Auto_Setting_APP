@@ -7,12 +7,18 @@ using System.Text.Json.Nodes;
 using PCBangSetup.App.Services;
 using PCBangSetup.Core;
 
+if (args.Length == 2 && args[0] == "--probe-progress-overlay") return await ProgressOverlayProbe.RunAsync(args[1]);
+
 if (args.Length == 2 && args[0] == "--stdin-probe")
 {
     Console.InputEncoding = new UTF8Encoding(false);
     string value = await Console.In.ReadLineAsync() ?? "";
     string rest = await Console.In.ReadToEndAsync();
-    await File.WriteAllTextAsync(args[1], Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))) + "\n" + (rest.Length == 0));
+    // Publish the marker only after the writer has closed its handle.
+    // File.Exists alone can otherwise race an in-progress write on Windows.
+    string pending = args[1] + ".pending";
+    await File.WriteAllTextAsync(pending, Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))) + "\n" + (rest.Length == 0));
+    File.Move(pending, args[1]);
     return 0;
 }
 
@@ -48,6 +54,29 @@ if (args.Length == 1 && args[0] == "--verify-installed-signatures")
 }
 
 var tests = new List<(string Name, Func<Task> Run)>();
+if (args.Length == 2 && args[0] is "--diagnose-session-settings" or "--verify-session-google-defaults" or "--verify-session-pip")
+{
+    var localRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PCBangSetup");
+    var localStore = new JournalStore(Path.Combine(localRoot, "Sessions"), WindowsSecurity.JournalKey(localRoot));
+    var journal = localStore.Load(args[1]);
+    if (journal.Cleaned) throw new InvalidOperationException("The session is cleaned.");
+    using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+    var browser = new BrowserAutomation(journal, localStore, Console.WriteLine);
+    if (args[0] == "--verify-session-pip")
+    {
+        await browser.InstallExtensionAsync(SetupCatalog.PipId, false, stop.Token);
+        bool enabled = await browser.ExtensionInstalledAsync(SetupCatalog.PipId, stop.Token);
+        Console.WriteLine("Google PiP installed and enabled=" + enabled + "; credentialsSubmitted=False");
+        return enabled ? 0 : 1;
+    }
+    if (args[0] == "--verify-session-google-defaults")
+    {
+        try { await browser.ConfigureGoogleDefaultsAsync(stop.Token); Console.WriteLine("Google home and normal-window search were verified through the product settings flow; credentialsSubmitted=False"); }
+        catch (Exception ex) { Console.WriteLine(SetupCoordinator.SafeMessage(ex)); Console.WriteLine(await browser.SettingsDiagnosticAsync(stop.Token)); return 1; }
+    }
+    else Console.WriteLine(await browser.SettingsDiagnosticAsync(stop.Token));
+    return 0;
+}
 if (args.Length == 3 && args[0] == "--verify-session-login" && args[2] is "naver" or "google")
 {
     var localRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PCBangSetup");
@@ -181,6 +210,21 @@ Test("Home settings match their own controls and exclude private search choices"
     Check(BrowserSettingsRules.IsNormalSearchCombo("Search engine used in the address bar"));
     Check(BrowserSettingsRules.IsNormalSearchCombo("주소 표시줄에서 사용되는 검색 엔진"));
     Check(!BrowserSettingsRules.IsNormalSearchCombo("Private window search engine used in the address bar"));
+});
+Test("An unnamed home switch is matched only through its exact uniquely associated label group", () =>
+{
+    Check(BrowserSettingsRules.IsHomeToggle("", "홈 버튼 표시", 1));
+    Check(BrowserSettingsRules.IsHomeToggle("", "Show home button", 1));
+    Check(!BrowserSettingsRules.IsHomeToggle("", "탭 검색 버튼 표시", 1));
+    Check(!BrowserSettingsRules.IsHomeToggle("", "홈 버튼 표시", 2));
+    Check(!BrowserSettingsRules.IsHomeToggle("", "홈 버튼 표시", 0));
+});
+Test("An unnamed homepage choice requires one radio and its one labelled address field in the nearest group", () =>
+{
+    Check(BrowserSettingsRules.CanAssociateHomeChoice(1, 1, 1));
+    Check(!BrowserSettingsRules.CanAssociateHomeChoice(2, 1, 1));
+    Check(!BrowserSettingsRules.CanAssociateHomeChoice(1, 0, 1));
+    Check(!BrowserSettingsRules.CanAssociateHomeChoice(1, 1, 2));
 });
 AsyncTest("Google defaults require readback and retry only settings still incomplete", async () =>
 {
