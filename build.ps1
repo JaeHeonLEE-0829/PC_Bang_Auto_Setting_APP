@@ -1,4 +1,4 @@
-param([switch]$SkipTests)
+﻿param([switch]$SkipTests)
 $ErrorActionPreference = 'Stop'
 $taskRoot = $PSScriptRoot
 $taskDotnet = Join-Path $taskRoot '.tools\dotnet\dotnet.exe'
