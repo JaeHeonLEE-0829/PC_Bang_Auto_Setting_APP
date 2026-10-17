@@ -48,6 +48,16 @@ if (args.Length == 1 && args[0] == "--verify-installed-signatures")
 }
 
 var tests = new List<(string Name, Func<Task> Run)>();
+if (args.Length == 2 && args[0] == "--diagnose-session-cleanup")
+{
+    var localRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PCBangSetup");
+    var localStore = new JournalStore(Path.Combine(localRoot, "Sessions"), WindowsSecurity.JournalKey(localRoot));
+    var journal = localStore.Load(args[1]);
+    string root = localStore.SessionPath(journal);
+    var found = ProcessTools.FindSessionProcesses(Path.Combine(root, "Profile"), Path.Combine(root, "Downloads", "AnyDesk.exe"));
+    Console.WriteLine($"Session process discovery: {found.Count}; AnyDesk: {found.Count(p => Path.GetFileName(p.Executable).Equals("AnyDesk.exe", StringComparison.OrdinalIgnoreCase))}; cleaned={journal.Cleaned}; snapshotPending={journal.AnyDeskSnapshotTaken}");
+    return 0;
+}
 if (args.Length == 2 && args[0] is "--diagnose-session-browser" or "--diagnose-session-store")
 {
     var localRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PCBangSetup");
@@ -870,6 +880,64 @@ AsyncTest("A locked profile remains recoverable and a second cleanup succeeds", 
     Check((await engine.CleanupAsync([j])).Count == 0 && store.Load(j.Id).Cleaned);
 });
 
+AsyncTest("Cleanup discovers multiple unrecorded AnyDesk images and preserves another location", async () =>
+{
+    var area = Area(); var store = Store(area); var journal = new SessionJournal(); store.Save(journal);
+    var downloads = Path.Combine(store.SessionPath(journal), "Downloads"); Directory.CreateDirectory(downloads);
+    var ownedImage = Path.Combine(downloads, "AnyDesk.exe");
+    // A harmless native loopback process reproduces a running portable executable lock.
+    File.Copy(Path.Combine(Environment.SystemDirectory, "ping.exe"), ownedImage);
+    var foreignFolder = Path.Combine(area, "existing-program"); Directory.CreateDirectory(foreignFolder);
+    var foreignImage = Path.Combine(foreignFolder, "AnyDesk.exe"); File.Copy(ownedImage, foreignImage);
+    var originalVault = Path.Combine(area, "original.pcvault"); File.WriteAllBytes(originalVault, encrypted);
+    using var first = CleanupTestProcess.Start(ownedImage);
+    using var second = CleanupTestProcess.Start(ownedImage);
+    using var foreign = CleanupTestProcess.Start(foreignImage);
+    try
+    {
+        var found = ProcessTools.FindSessionProcesses(Path.Combine(store.SessionPath(journal), "Profile"), ownedImage);
+        Check(found.Count == 2 && found.Any(p => p.Id == first.Id) && found.Any(p => p.Id == second.Id));
+        Check(found.All(p => p.Id != foreign.Id) && journal.Processes.Count == 0);
+        var errors = await new SetupCoordinator(store).CleanupAsync([journal]);
+        Check(errors.Count == 0, string.Join("; ", errors));
+        Check(first.HasExited && second.HasExited && !foreign.HasExited);
+        Check(!Directory.Exists(downloads) && File.Exists(foreignImage) && File.Exists(originalVault));
+        var saved = store.Load(journal.Id);
+        Check(saved.Cleaned && saved.Processes.Count == 2 && saved.Processes.All(p => p.Id != foreign.Id));
+        Check((await new SetupCoordinator(store).CleanupAsync([saved])).Count == 0);
+    }
+    finally
+    {
+        foreach (var process in new[] { first, second, foreign })
+            if (!process.HasExited) { process.Kill(true); await process.WaitForExitAsync(); }
+    }
+});
+AsyncTest("Cleanup process stopping rejects a reused PID identity and a different image", async () =>
+{
+    var image = Path.Combine(Area(), "AnyDesk.exe"); File.Copy(Path.Combine(Environment.SystemDirectory, "ping.exe"), image);
+    using var process = CleanupTestProcess.Start(image);
+    var identity = ProcessTools.Track(process);
+    try
+    {
+        await ProcessTools.StopOwnedAsync(identity with { StartedUtcTicks = identity.StartedUtcTicks + 1 });
+        await ProcessTools.StopOwnedAsync(identity with { Executable = image + ".other" });
+        Check(!process.HasExited);
+    }
+    finally { await ProcessTools.StopOwnedAsync(identity); }
+    Check(process.HasExited);
+});
+AsyncTest("A locked portable download retains recovery state until the next cleanup", async () =>
+{
+    var store = Store(Area()); var journal = new SessionJournal(); store.Save(journal);
+    string downloads = Path.Combine(store.SessionPath(journal), "Downloads"); Directory.CreateDirectory(downloads);
+    string file = Path.Combine(downloads, "AnyDesk.exe"); File.WriteAllText(file, "synthetic locked download");
+    var engine = new SetupCoordinator(store);
+    using (var locked = new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+    { Check((await engine.CleanupAsync([journal])).Count > 0 && !store.Load(journal.Id).Cleaned); }
+    Check((await engine.CleanupAsync([store.Load(journal.Id)])).Count == 0 && store.Load(journal.Id).Cleaned);
+    Check(!Directory.Exists(downloads));
+});
+
 int failed = 0;
 try
 {
@@ -890,6 +958,17 @@ return failed == 0 ? 0 : 1;
 sealed class FakeHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> response) : HttpMessageHandler
 {
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => Task.FromResult(response(request));
+}
+
+static class CleanupTestProcess
+{
+    public static System.Diagnostics.Process Start(string image)
+    {
+        var info = new System.Diagnostics.ProcessStartInfo(image)
+        { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        info.ArgumentList.Add("-t"); info.ArgumentList.Add("127.0.0.1");
+        return System.Diagnostics.Process.Start(info)!;
+    }
 }
 
 sealed class InterruptedStream(CancellationTokenSource cancellation) : Stream

@@ -314,19 +314,43 @@ public sealed class SetupCoordinator
         {
             var localErrors = new List<string>();
             var root = store.SessionPath(session);
-            foreach (var orphan in ProcessTools.FindSessionProcesses(Path.Combine(root, "Profile"), Path.Combine(root, "Downloads", "AnyDesk.exe")))
-                if (!session.Processes.Any(p => p.Id == orphan.Id && p.StartedUtcTicks == orphan.StartedUtcTicks)) session.Processes.Add(orphan);
-            foreach (var tracked in session.Processes.AsEnumerable().Reverse())
+            string profile = Path.Combine(root, "Profile"), portableAnyDesk = Path.Combine(root, "Downloads", "AnyDesk.exe");
+            // A closing launcher can leave/restart a background process. Discover,
+            // checkpoint, and drain again before restoring config or deleting exe.
+            for (int pass = 0; pass < 3; pass++)
             {
-                try { await ProcessTools.StopOwnedAsync(tracked); }
-                catch (Exception ex) { localErrors.Add("프로그램 종료: " + SafeMessage(ex)); }
+                foreach (var orphan in ProcessTools.FindSessionProcesses(profile, portableAnyDesk))
+                    if (!session.Processes.Any(p => p.Id == orphan.Id && p.StartedUtcTicks == orphan.StartedUtcTicks)) session.Processes.Add(orphan);
+                store.Save(session);
+                var stopErrors = new List<string>();
+                foreach (var tracked in session.Processes.AsEnumerable().Reverse())
+                {
+                    try { await ProcessTools.StopOwnedAsync(tracked); }
+                    catch (Exception ex) { stopErrors.Add("이번 세션 프로그램 종료: " + SafeMessage(ex)); }
+                }
+                if (ProcessTools.FindSessionProcesses(profile, portableAnyDesk).Count == 0)
+                {
+                    await Task.Delay(250);
+                    if (ProcessTools.FindSessionProcesses(profile, portableAnyDesk).Count == 0)
+                    { localErrors.AddRange(stopErrors); break; }
+                }
+                if (pass == 2) { localErrors.AddRange(stopErrors); break; }
+                await Task.Delay(250);
             }
-            try { anyDesk.Restore(session); }
-            catch (Exception ex) { localErrors.Add("AnyDesk 설정 복구: " + SafeMessage(ex)); }
+            bool anyDeskStillRunning = ProcessTools.FindSessionProcesses(profile, portableAnyDesk)
+                .Any(p => p.Executable.Equals(portableAnyDesk, StringComparison.OrdinalIgnoreCase));
+            if (anyDeskStillRunning)
+                localErrors.Add("이번 세션의 AnyDesk가 아직 실행 중입니다. AnyDesk 프로그램을 종료한 뒤 ‘해제 및 정리’를 다시 눌러 주세요. 설정 백업과 실행 파일은 보존했습니다.");
+            else
+            {
+                try { anyDesk.Restore(session); }
+                catch (Exception ex) { localErrors.Add("AnyDesk 설정 복구: " + SafeMessage(ex)); }
+            }
             try { await RemoveOwnedBraveAsync(session); }
             catch (Exception ex) { localErrors.Add("Brave 제거: " + SafeMessage(ex)); }
             foreach (var relative in new[] { "Profile", "Downloads" })
             {
+                if (relative == "Downloads" && anyDeskStillRunning) continue;
                 try { PathSafety.DeleteTree(root, relative); }
                 catch (Exception ex) { localErrors.Add(relative + " 정리: " + SafeMessage(ex)); }
             }

@@ -32,12 +32,22 @@ public static class ProcessTools
     public static List<TrackedProcess> FindSessionProcesses(string profile, string portableAnyDesk)
     {
         var result = new List<TrackedProcess>();
+        // Reconnects and AnyDesk background processes can outlive the original
+        // launcher. Query their real image paths, independent of WMI/argv layout.
+        foreach (var process in Process.GetProcessesByName("AnyDesk"))
+            using (process)
+                try
+                {
+                    var tracked = Track(process);
+                    if (tracked.Executable.Equals(Path.GetFullPath(portableAnyDesk), StringComparison.OrdinalIgnoreCase)) result.Add(tracked);
+                }
+                catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or ArgumentException) { }
         object? locator = null, service = null, items = null;
         try
         {
             locator = Activator.CreateInstance(Type.GetTypeFromProgID("WbemScripting.SWbemLocator")!);
             service = ((dynamic)locator!).ConnectServer(".", "root\\cimv2");
-            items = ((dynamic)service).ExecQuery("SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name='brave.exe' OR Name='AnyDesk.exe'");
+            items = ((dynamic)service).ExecQuery("SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name='brave.exe'");
             foreach (dynamic item in (dynamic)items)
             {
                 try
@@ -52,15 +62,15 @@ public static class ProcessTools
                         for (int i = 0; i < count; i++)
                         {
                             string argument = Marshal.PtrToStringUni(Marshal.ReadIntPtr(pointer, i * IntPtr.Size)) ?? "";
-                            if (argument.Equals("--user-data-dir=" + profile, StringComparison.OrdinalIgnoreCase) ||
-                                (i == 0 && argument.Equals(portableAnyDesk, StringComparison.OrdinalIgnoreCase))) matches = true;
+                            if (argument.Equals("--user-data-dir=" + profile, StringComparison.OrdinalIgnoreCase)) matches = true;
                         }
                     }
                     finally { LocalFree(pointer); }
                     if (matches)
                     {
                         using var process = Process.GetProcessById((int)(uint)item.ProcessId);
-                        result.Add(Track(process));
+                        var tracked = Track(process);
+                        if (!result.Any(p => p.Id == tracked.Id && p.StartedUtcTicks == tracked.StartedUtcTicks)) result.Add(tracked);
                     }
                 }
                 catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or ArgumentException) { }
@@ -154,9 +164,23 @@ public static class ProcessTools
     {
         using var process = Match(tracked);
         if (process == null) return;
-        process.CloseMainWindow();
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        try { await process.WaitForExitAsync(timeout.Token); }
-        catch (OperationCanceledException) { if (!process.HasExited) { process.Kill(true); await process.WaitForExitAsync(); } }
+        try
+        {
+            if (process.CloseMainWindow())
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                try { await process.WaitForExitAsync(timeout.Token); }
+                catch (OperationCanceledException) { /* A tray window may hide instead of exiting. */ }
+            }
+            if (!process.HasExited)
+            {
+                // AnyDesk children are discovered by their exact image path on the
+                // next cleanup pass. Do not kill another installed app it opened.
+                process.Kill(!Path.GetFileName(tracked.Executable).Equals("AnyDesk.exe", StringComparison.OrdinalIgnoreCase));
+                await process.WaitForExitAsync();
+            }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception && process.HasExited)
+        { /* Another owned process may have already terminated this child. */ }
     }
 }
