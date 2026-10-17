@@ -150,6 +150,59 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
         await Task.Delay(1500, token);
     }
 
+    private IEnumerable<AutomationElement> NativeTabs() => Elements(Root(), ControlType.TabItem, visibleOnly: false).Where(e => !InDocument(e));
+    private static string TabId(AutomationElement tab) => string.Join(":", tab.GetRuntimeId());
+    private static bool Selected(AutomationElement tab) => tab.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var pattern) && ((SelectionItemPattern)pattern).Current.IsSelected;
+    private IReadOnlyList<BrowserTab> ReadTabs() => NativeTabs().Select(e => new BrowserTab(TabId(e), e.Current.Name, Selected(e))).ToArray();
+
+    private Task<bool> SelectTabAsync(string id, CancellationToken token) => Task.Run(() =>
+    {
+        token.ThrowIfCancellationRequested();
+        try
+        {
+            var tab = NativeTabs().FirstOrDefault(t => TabId(t) == id);
+            if (tab == null || !tab.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var pattern)) return false;
+            ((SelectionItemPattern)pattern).Select();
+            for (int attempt = 0; attempt < 10; attempt++)
+            {
+                token.ThrowIfCancellationRequested();
+                if (Selected(tab)) { Thread.Sleep(150); return true; }
+                Thread.Sleep(100);
+            }
+        }
+        catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException) { }
+        return false;
+    }, token);
+
+    private Task<bool> CreateTabAsync(CancellationToken token) => Task.Run(() =>
+    {
+        token.ThrowIfCancellationRequested();
+        var before = ReadTabs();
+        if (before.Count == 0) return false;
+        Focus(AddressBar());
+        KeyChord(0x11, 0x54); // Ctrl+T, only in the bound dedicated Brave window.
+        for (int attempt = 0; attempt < 25; attempt++)
+        {
+            token.ThrowIfCancellationRequested();
+            var after = ReadTabs();
+            if (after.Count > before.Count && after.Any(t => t.Selected && before.All(old => old.Id != t.Id))) return true;
+            Thread.Sleep(100);
+        }
+        return false;
+    }, token);
+
+    public Task EnsureServiceTabAsync(bool google, CancellationToken token) => EnsureTabAsync(google ? BrowserTabPurpose.YouTube : BrowserTabPurpose.Chzzk, token);
+    private Task EnsureTabAsync(BrowserTabPurpose purpose, CancellationToken token) => ServiceTabRouter.EnsureAsync(purpose,
+        ct => Task.Run(() => Address(false), ct), ReadTabs, SelectTabAsync, CreateTabAsync, NavigateAsync, token);
+
+    public Task<string> ServiceTabsDiagnosticAsync(CancellationToken token) => Task.Run(() =>
+    {
+        token.ThrowIfCancellationRequested();
+        var tabs = ReadTabs();
+        string address = Address(false);
+        return $"Native tabs={tabs.Count}; selectedChzzk={BrowserDetection.IsServiceAddress(false, address)}; selectedYouTube={BrowserDetection.IsServiceAddress(true, address)}";
+    }, token);
+
     private void Focus(AutomationElement element)
     {
         Native.SetForegroundWindow(window);
@@ -250,6 +303,7 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
     {
         if (await ExtensionInstalledAsync(id, token)) return;
         await Task.Run(() => DismissPasswordSavePrompt(), token);
+        await EnsureTabAsync(BrowserTabPurpose.Extensions, token);
         // Rechecking may start on an unrelated tab. Always bring the requested store item back.
         await NavigateAsync("https://chromewebstore.google.com/detail/" + id, token);
         bool invoked = false;
@@ -302,6 +356,7 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
 
     public async Task LoginAsync(bool google, Credentials credentials, Action checkpoint, CancellationToken token)
     {
+        await EnsureServiceTabAsync(google, token);
         if (google) { await LoginGoogleAsync(credentials, checkpoint, token); return; }
         const string key = "naver";
         int phase = journal.LoginPhases.GetValueOrDefault(key);
@@ -424,12 +479,7 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
 
     public async Task<bool> VerifyLoginAsync(bool google, CancellationToken token, bool navigateToService = false, bool allowFocus = true)
     {
-        if (navigateToService)
-        {
-            var address = await Task.Run(() => Address(), token);
-            if (!BrowserDetection.IsServiceAddress(google, address) && !BrowserDetection.IsAuthenticationAddress(google, address))
-                await NavigateAsync(google ? "https://www.youtube.com/" : "https://chzzk.naver.com/", token);
-        }
+        if (navigateToService && allowFocus) await EnsureServiceTabAsync(google, token);
         for (int attempt = 0; attempt < 8; attempt++)
         {
             token.ThrowIfCancellationRequested();

@@ -48,6 +48,24 @@ if (args.Length == 1 && args[0] == "--verify-installed-signatures")
 }
 
 var tests = new List<(string Name, Func<Task> Run)>();
+if (args.Length is 1 or 2 && args[0] == "--probe-service-tabs")
+{
+    var localRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PCBangSetup");
+    var localStore = new JournalStore(Path.Combine(localRoot, "Sessions"), WindowsSecurity.JournalKey(localRoot));
+    var journal = args.Length == 2 ? localStore.Load(args[1]) : new SessionJournal { BraveExecutable = ProcessTools.FindBrave() };
+    if (journal.Cleaned || journal.BraveExecutable == null) throw new InvalidOperationException("No active Brave test session.");
+    WindowsSecurity.VerifyPublisher(journal.BraveExecutable, true); localStore.Save(journal);
+    using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+    var browser = new BrowserAutomation(journal, localStore);
+    await browser.StartAsync(stop.Token); journal.Steps["brave"] = StepState.Completed; localStore.Save(journal);
+    Console.WriteLine("Tab probe session=" + journal.Id);
+    foreach (bool google in new[] { false, true, false, true })
+    {
+        await browser.EnsureServiceTabAsync(google, stop.Token);
+        Console.WriteLine(await browser.ServiceTabsDiagnosticAsync(stop.Token));
+    }
+    return 0; // Keep the two public viewing pages open; no credentials used.
+}
 if (args.Length == 2 && args[0] == "--diagnose-session-cleanup")
 {
     var localRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PCBangSetup");
@@ -333,6 +351,64 @@ Test("Elided browser schemes are not inferred from continuation query URLs", () 
     Check(BrowserDetection.HasLeadingWebScheme("http://accounts.google.com/"));
     foreach (var address in new[] { "", "example.test/?https://accounts.google.com/", " https://accounts.google.com/", "javascript:https://accounts.google.com/" })
         Check(!BrowserDetection.HasLeadingWebScheme(address));
+});
+AsyncTest("YouTube login gets its own tab and leaves a CHZZK stream at its original URL", async () =>
+{
+    var browser = new TabTestBrowser("chzzk", "My stream - CHZZK", "https://chzzk.naver.com/live/example");
+    await browser.Ensure(BrowserTabPurpose.YouTube);
+    Check(browser.Urls["chzzk"].EndsWith("/live/example") && browser.Urls.Count == 2);
+    Check(browser.Urls[browser.Selected] == ServiceTabRouter.Home(BrowserTabPurpose.YouTube));
+});
+AsyncTest("Retries and resumed setup reuse both existing viewing tabs without reloads or duplicates", async () =>
+{
+    var browser = new TabTestBrowser("chzzk", "치지직", "https://chzzk.naver.com/live/example");
+    browser.Add("youtube", "Video - YouTube", "https://www.youtube.com/watch?v=example");
+    browser.Add("store", "Chrome Web Store", "https://chromewebstore.google.com/"); browser.Selected = "store";
+    foreach (var purpose in new[] { BrowserTabPurpose.YouTube, BrowserTabPurpose.Chzzk, BrowserTabPurpose.YouTube, BrowserTabPurpose.Chzzk })
+        await browser.Ensure(purpose);
+    Check(browser.Urls.Count == 3 && browser.Navigations == 0 && browser.Urls["youtube"].EndsWith("v=example"));
+});
+AsyncTest("A pending Google challenge and a Naver login page are preserved in their own tabs", async () =>
+{
+    var browser = new TabTestBrowser("challenge", "로그인 - Google 계정", "https://accounts.google.com/v3/signin/challenge/totp");
+    await browser.Ensure(BrowserTabPurpose.YouTube);
+    Check(browser.Urls.Count == 1 && browser.Navigations == 0);
+    await browser.Ensure(BrowserTabPurpose.Chzzk);
+    Check(browser.Urls["challenge"].Contains("/challenge/") && browser.Urls.Count == 2);
+    browser.Urls[browser.Selected] = "https://nid.naver.com/nidlogin.login";
+    await browser.Ensure(BrowserTabPurpose.Chzzk);
+    Check(browser.Navigations == 1 && browser.Urls[browser.Selected].Contains("nidlogin"));
+});
+AsyncTest("Extension retries get a work tab without replacing either viewing page", async () =>
+{
+    var browser = new TabTestBrowser("chzzk", "CHZZK", "https://chzzk.naver.com/");
+    browser.Add("youtube", "YouTube", "https://www.youtube.com/watch?v=example"); browser.Selected = "youtube";
+    await browser.Ensure(BrowserTabPurpose.Extensions); await browser.Ensure(BrowserTabPurpose.Extensions);
+    Check(browser.Urls.Count == 3 && browser.Navigations == 1);
+    Check(browser.Urls["youtube"].EndsWith("v=example") && browser.Urls["chzzk"] == "https://chzzk.naver.com/");
+});
+AsyncTest("A service-like tab title does not authorize reusing or overwriting an unrelated website", async () =>
+{
+    var browser = new TabTestBrowser("other", "My page", "https://example.test/");
+    browser.Add("spoof", "YouTube", "https://www.youtube.com.attacker.example/");
+    await browser.Ensure(BrowserTabPurpose.YouTube);
+    Check(browser.Urls.Count == 3 && browser.Urls["spoof"] == "https://www.youtube.com.attacker.example/");
+    Check(browser.Urls["other"] == "https://example.test/" && browser.Urls[browser.Selected] == "https://www.youtube.com/");
+});
+AsyncTest("Failure to confirm a new tab never navigates an existing viewing tab", async () =>
+{
+    var browser = new TabTestBrowser("chzzk", "CHZZK", "https://chzzk.naver.com/live/example") { CanCreate = false };
+    bool waiting = false;
+    try { await browser.Ensure(BrowserTabPurpose.YouTube); }
+    catch (UserActionRequiredException ex) { waiting = ex.LoginInputPending; }
+    Check(waiting && browser.Urls.Count == 1 && browser.Navigations == 0 && browser.Urls["chzzk"].EndsWith("/live/example"));
+});
+AsyncTest("Cancelled tab preparation performs no selection, creation or navigation", async () =>
+{
+    var browser = new TabTestBrowser("chzzk", "CHZZK", "https://chzzk.naver.com/");
+    using var stop = new CancellationTokenSource(); stop.Cancel(); bool cancelled = false;
+    try { await browser.Ensure(BrowserTabPurpose.YouTube, stop.Token); } catch (OperationCanceledException) { cancelled = true; }
+    Check(cancelled && browser.Urls.Count == 1 && browser.Navigations == 0 && browser.Selections == 0);
 });
 Test("Vault round trip preserves Unicode credentials", () => Check(vault.Decrypt(encrypted, password) == data));
 Test("Existing vault payloads use the requested default AnyDesk address", () =>
@@ -969,6 +1045,23 @@ static class CleanupTestProcess
         info.ArgumentList.Add("-t"); info.ArgumentList.Add("127.0.0.1");
         return System.Diagnostics.Process.Start(info)!;
     }
+}
+
+sealed class TabTestBrowser
+{
+    public Dictionary<string, string> Urls { get; } = [];
+    private readonly Dictionary<string, string> titles = [];
+    public string Selected { get; set; }
+    public bool CanCreate { get; set; } = true;
+    public int Navigations { get; private set; }
+    public int Selections { get; private set; }
+    public TabTestBrowser(string id, string title, string url) { Selected = id; Add(id, title, url); }
+    public void Add(string id, string title, string url) { Urls[id] = url; titles[id] = title; }
+    public Task Ensure(BrowserTabPurpose purpose, CancellationToken token = default) => ServiceTabRouter.EnsureAsync(purpose,
+        _ => Task.FromResult(Urls[Selected]), () => Urls.Keys.Select(k => new BrowserTab(k, titles[k], k == Selected)).ToArray(),
+        (id, _) => { Selections++; if (!Urls.ContainsKey(id)) return Task.FromResult(false); Selected = id; return Task.FromResult(true); },
+        _ => { if (!CanCreate) return Task.FromResult(false); string id = Guid.NewGuid().ToString("N"); Add(id, "New tab", "about:blank"); Selected = id; return Task.FromResult(true); },
+        (url, _) => { Navigations++; Urls[Selected] = url; titles[Selected] = purpose.ToString(); return Task.CompletedTask; }, token);
 }
 
 sealed class InterruptedStream(CancellationTokenSource cancellation) : Stream
