@@ -13,6 +13,7 @@ namespace PCBangSetup.App;
 
 public partial class MainWindow : Window
 {
+    public string AppVersion => "PERSONAL EDITION  ·  v" + typeof(MainWindow).Assembly.GetName().Version?.ToString(3);
     public ObservableCollection<StepView> Steps { get; } = new(SetupCatalog.Steps.Select((s, i) => new StepView(s.Id, s.Name, s.Description, i + 1)));
     private readonly JournalStore store;
     private readonly SetupCoordinator coordinator;

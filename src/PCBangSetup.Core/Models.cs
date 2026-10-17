@@ -23,9 +23,11 @@ public sealed record VaultData
 
 public enum StepState { Pending, Running, WaitingForUser, Completed, Skipped, Failed, Cancelled, UserConfirmed }
 public sealed record StepUpdate(string Id, StepState State, string Message);
-public sealed class UserActionRequiredException(string message, bool loginInputPending = false) : Exception(message)
+public enum UserActionReason { Unspecified, AmbiguousScreen, Challenge, AutomationBlocked, UnsafeTarget }
+public sealed class UserActionRequiredException(string message, bool loginInputPending = false, UserActionReason reason = UserActionReason.Unspecified) : Exception(message)
 {
     public bool LoginInputPending { get; } = loginInputPending;
+    public UserActionReason Reason { get; } = reason;
 }
 public sealed class SetupException(string message) : Exception(message);
 

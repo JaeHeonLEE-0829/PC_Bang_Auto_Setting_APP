@@ -12,7 +12,43 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
 {
     private IntPtr window;
     private string Profile => PathSafety.Child(store.SessionPath(journal), "Profile");
-    private static readonly string[] AddressNames = ["주소창 및 검색창", "주소 및 검색창", "주소창", "Address and search bar", "Address bar", "Search or enter address"];
+    private readonly Dictionary<(BrowserRule, AutomationFailure, int), int> diagnosticCounts = new();
+
+    private void Diagnose(AutomationStage stage, BrowserRule rule, AutomationFailure category, int candidates = 0)
+    {
+        lock (diagnosticCounts)
+        {
+            var key = (rule, category, candidates);
+            int attempt = diagnosticCounts.GetValueOrDefault(key) + 1;
+            diagnosticCounts[key] = attempt;
+            // Polling the same unsupported screen must not fill a log every half second.
+            if (attempt != 1 && attempt % 20 != 0) return;
+            bool saved = AutomationDiagnostics.Append(store.SessionPath(journal), journal.BraveExecutable, stage, rule, category, attempt, candidates);
+            if (!saved && attempt == 1) report?.Invoke("자동화 진단 기록을 저장하지 못했습니다. 세팅은 계속할 수 있습니다.");
+        }
+    }
+
+    private static SemanticControl Describe(AutomationElement element, bool? document = null)
+    {
+        var c = element.Current;
+        var role = c.ControlType == ControlType.Edit ? SemanticRole.Edit : c.ControlType == ControlType.ComboBox ? SemanticRole.ComboBox :
+            c.ControlType == ControlType.Button ? SemanticRole.Button : c.ControlType == ControlType.Hyperlink ? SemanticRole.Link :
+            c.ControlType == ControlType.MenuItem ? SemanticRole.MenuItem : SemanticRole.Other;
+        return new(role, c.Name, c.AutomationId, c.HelpText, c.LabeledBy?.Current.Name ?? "", c.IsPassword,
+            document ?? InDocument(element), c.IsEnabled, !c.IsOffscreen, c.IsKeyboardFocusable);
+    }
+
+    private AutomationElement? SelectControl(AutomationElement[] elements, BrowserRule rule, AutomationStage stage,
+        bool allowOffscreen = false, Func<AutomationElement, bool>? document = null)
+    {
+        var result = BrowserSemanticRules.Select(elements.Select(e => Describe(e, document?.Invoke(e))), rule, allowOffscreen);
+        Diagnose(stage, rule, result.State == SelectionState.Unique ? AutomationFailure.None :
+            result.State == SelectionState.Ambiguous ? AutomationFailure.AmbiguousCandidates :
+            elements.Length == 0 ? AutomationFailure.UnsupportedStructure : AutomationFailure.MissingCandidate, result.Count);
+        if (result.State == SelectionState.Ambiguous)
+            throw new UserActionRequiredException("같은 용도의 화면 요소가 여러 개여서 자동 조작을 멈췄습니다. 전용 Brave에서 해당 단계를 직접 진행한 뒤 ‘다시 확인’을 눌러 주세요.", loginInputPending: stage is AutomationStage.Identifier or AutomationStage.Password, reason: UserActionReason.AmbiguousScreen);
+        return result.State == SelectionState.Unique ? elements[result.Index] : null;
+    }
 
     public async Task StartAsync(CancellationToken token)
     {
@@ -78,8 +114,7 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
 
     private AutomationElement AddressBar()
     {
-        var address = Elements(Root(), ControlType.Edit).FirstOrDefault(e =>
-            !InDocument(e) && AddressNames.Contains(e.Current.Name, StringComparer.OrdinalIgnoreCase));
+        var address = SelectControl(Elements(Root(), ControlType.Edit).ToArray(), BrowserRule.AddressV1, AutomationStage.Address);
         return address ?? throw new UserActionRequiredException("주소창을 확인할 수 없습니다. Brave 창을 표시하고 한국어 또는 영어 UI에서 다시 확인해 주세요.");
     }
 
@@ -215,8 +250,9 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
             throw new UserActionRequiredException("Brave가 입력을 받을 수 없습니다. 전용 Brave 창을 앞으로 가져온 뒤 다시 확인해 주세요.");
     }
 
-    private void TypeLiteral(string text, AutomationElement target)
+    private void TypeLiteral(string text, AutomationElement target, string? authenticationHost = null)
     {
+        if (authenticationHost != null) DemandCredentialTarget(target, authenticationHost);
         if (Native.GetForegroundWindow() != window || !target.Current.HasKeyboardFocus)
             throw new UserActionRequiredException("입력 창이 바뀌어 자동 입력을 멈췄습니다. 전용 Brave 창에서 계속해 주세요.");
         var inputs = new Native.Input[text.Length * 2];
@@ -246,26 +282,49 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
 
     private void Fill(AutomationElement field, string text, params string[] hosts)
     {
-        if (!On(hosts) || !InDocument(field)) throw new UserActionRequiredException("공식 로그인 페이지를 확인할 수 없어 계정 입력을 멈췄습니다.");
+        if (hosts.Length != 1 || !On(hosts) || !InAllowedDocument(field, hosts))
+            throw new UserActionRequiredException("공식 로그인 문서를 확인할 수 없어 계정 입력을 멈췄습니다.", loginInputPending: true, reason: UserActionReason.UnsafeTarget);
         Focus(field);
-        // Recheck origin after focusing the field and before sending any secret.
-        if (!On(hosts)) throw new UserActionRequiredException("로그인 주소가 바뀌어 자동 입력을 멈췄습니다.");
+        DemandCredentialTarget(field, hosts[0]);
         // Native typing also emits the input events used by Google's form. A UIA SetValue
         // can change a displayed value without the page accepting it as entered text.
         KeyChord(0x11, 0x41);
-        TypeLiteral(text, field);
+        TypeLiteral(text, field, hosts[0]);
     }
 
-    private AutomationElement? DocumentButton(string pattern, bool includeOffscreen = false)
+    private bool InAllowedDocument(AutomationElement element, params string[] hosts)
     {
-        foreach (var type in new[] { ControlType.Button, ControlType.Hyperlink })
+        var root = Root(); int documents = 0; bool owned = false;
+        var current = element;
+        for (int depth = 0; depth < 128 && current != null; depth++, current = TreeWalker.RawViewWalker.GetParent(current))
         {
-            var match = Elements(Root(), type, visibleOnly: !includeOffscreen).FirstOrDefault(e => InDocument(e) && e.Current.IsEnabled &&
-                (!includeOffscreen || e.Current.IsKeyboardFocusable) && Regex.IsMatch(e.Current.Name.Trim(), pattern, RegexOptions.IgnoreCase));
-            if (match != null) return match;
+            if (Automation.Compare(current, root)) { owned = true; break; }
+            if (current.Current.ControlType != ControlType.Document) continue;
+            if (++documents > 1) return false; // Embedded documents/frames do not inherit the top page's trusted origin.
+            string documentAddress = ReadValue(current);
+            if (documentAddress.Length > 0 && !IsTrustedAddress(documentAddress, hosts)) return false;
         }
-        return null;
+        return owned && documents == 1;
     }
+
+    private void DemandCredentialTarget(AutomationElement field, string host)
+    {
+        bool google = host == "accounts.google.com";
+        var current = FindInput(google, field.Current.IsPassword);
+        var target = new CredentialTarget(current != null && Automation.Compare(current, field), On(host),
+            InAllowedDocument(field, host), Native.GetForegroundWindow() == window, field.Current.HasKeyboardFocus);
+        if (target.Safe) return;
+        bool password = field.Current.IsPassword;
+        Diagnose(password ? AutomationStage.Password : AutomationStage.Identifier,
+            google ? password ? BrowserRule.GooglePasswordV1 : BrowserRule.GoogleIdentifierV1 : password ? BrowserRule.NaverPasswordV1 : BrowserRule.NaverIdentifierV1,
+            AutomationFailure.UnsafeTarget);
+        throw new UserActionRequiredException("전용 창·공식 주소·입력 문서·포커스를 확인하지 못해 계정 입력을 멈췄습니다. Brave에서 직접 진행한 뒤 다시 확인해 주세요.", loginInputPending: true, reason: UserActionReason.UnsafeTarget);
+    }
+
+    private AutomationElement? DocumentButton(BrowserRule rule, bool includeOffscreen = false) => SelectControl(
+        new[] { ControlType.Button, ControlType.Hyperlink }.SelectMany(type => Elements(Root(), type, !includeOffscreen)).ToArray(),
+        rule, rule == BrowserRule.StoreAddV1 ? AutomationStage.Extension : AutomationStage.Identifier, includeOffscreen,
+        e => InAllowedDocument(e, rule == BrowserRule.StoreAddV1 ? "chromewebstore.google.com" : "accounts.google.com"));
 
     private static bool Invoke(AutomationElement? element)
     {
@@ -302,31 +361,39 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
     public async Task InstallExtensionAsync(string id, bool resume, CancellationToken token)
     {
         if (await ExtensionInstalledAsync(id, token)) return;
-        await Task.Run(() => DismissPasswordSavePrompt(), token);
+        await BrowserScreenRetry.ReadAsync(DismissPasswordSavePrompt,
+            () => Diagnose(AutomationStage.Extension, BrowserRule.StoreAddV1, AutomationFailure.ScreenReplaced), token);
         await EnsureTabAsync(BrowserTabPurpose.Extensions, token);
         // Rechecking may start on an unrelated tab. Always bring the requested store item back.
         await NavigateAsync("https://chromewebstore.google.com/detail/" + id, token);
         bool invoked = false;
         for (int attempt = 0; attempt < 24 && !invoked; attempt++)
         {
-            invoked = await Task.Run(() =>
+            invoked = await BrowserScreenRetry.ReadAsync(() =>
             {
-                if (!On("chromewebstore.google.com") || !Address().Contains("/" + id, StringComparison.Ordinal)) return false;
+                if (!BrowserDetection.IsStoreItemAddress(Address(), id)) return false;
                 DismissPasswordSavePrompt();
                 // Chromium may mark the real enabled Add button offscreen. Focus/scroll
                 // this exact control only after verifying the official extension item.
-                var add = DocumentButton("^(Brave에 추가|Chrome에 추가|Add to Brave|Add to Chrome)$", includeOffscreen: true);
+                var add = DocumentButton(BrowserRule.StoreAddV1, includeOffscreen: true);
                 if (add == null) return false;
                 // A background UIA Invoke can return without Chrome accepting a store install
                 // gesture. Focus the observed button and send a native button activation once.
                 Focus(add);
                 token.ThrowIfCancellationRequested();
+                if (!BrowserDetection.IsStoreItemAddress(Address(), id) || !InAllowedDocument(add, "chromewebstore.google.com") ||
+                    Native.GetForegroundWindow() != window || !add.Current.HasKeyboardFocus)
+                    throw new UserActionRequiredException("공식 확장 항목과 버튼 포커스를 다시 확인하지 못했습니다. 전용 Brave에서 직접 설치한 뒤 다시 확인해 주세요.");
                 Press(0x20);
                 return true;
-            }, token);
+            }, () => Diagnose(AutomationStage.Extension, BrowserRule.StoreAddV1, AutomationFailure.ScreenReplaced), token);
             if (!invoked) { if (await ExtensionInstalledAsync(id, token)) return; await Task.Delay(500, token); }
         }
-        if (!invoked) throw new UserActionRequiredException("해당 확장 프로그램의 공식 스토어에서 설치 버튼을 확인하지 못했습니다. 직접 설치하거나 Brave 버전과 매장 정책을 확인한 뒤 다시 확인해 주세요.");
+        if (!invoked)
+        {
+            Diagnose(AutomationStage.Extension, BrowserRule.StoreAddV1, AutomationFailure.Timeout);
+            throw new UserActionRequiredException("해당 확장 프로그램의 공식 스토어에서 설치 버튼을 확인하지 못했습니다. 직접 설치하거나 Brave 버전과 매장 정책을 확인한 뒤 다시 확인해 주세요.");
+        }
         bool installed = await ExtensionInstallWaiter.WaitAsync(ct => ExtensionInstalledAsync(id, ct), ct => Task.Run(() =>
         {
             // The exact HTTPS store item was verified immediately before invoking Add above.
@@ -334,14 +401,15 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
             // Focusing the omnibox here can dismiss the permission bubble before it is confirmed.
             try
             {
-                var confirm = Elements(Root(), ControlType.Button).FirstOrDefault(e => !InDocument(e) && e.Current.IsEnabled &&
-                    Regex.IsMatch(e.Current.Name, "^(확장 프로그램 추가|확장 추가|Add extension)$", RegexOptions.IgnoreCase));
+                if (!BrowserDetection.IsStoreItemAddress(Address(false), id)) return false;
+                var confirm = SelectControl(Elements(Root(), ControlType.Button).ToArray(), BrowserRule.ExtensionConfirmV1, AutomationStage.Extension);
                 return Invoke(confirm);
             }
             catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException)
             { return false; }
         }, ct), TimeSpan.FromSeconds(45), TimeSpan.FromMilliseconds(500), token);
         if (installed) return;
+        Diagnose(AutomationStage.Extension, BrowserRule.ExtensionConfirmV1, AutomationFailure.Timeout);
         throw new UserActionRequiredException("설치 완료를 확인하지 못했습니다. 전용 Brave에서 확장 설치 또는 권한 승인을 마친 뒤 다시 확인해 주세요.");
     }
 
@@ -355,6 +423,19 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
     }, token);
 
     public async Task LoginAsync(bool google, Credentials credentials, Action checkpoint, CancellationToken token)
+    {
+        try { await LoginCoreAsync(google, credentials, checkpoint, token); }
+        catch (UserActionRequiredException ex) when (ex.Reason == UserActionReason.Unspecified)
+        {
+            // Classify a post-submission block/challenge without touching the form or repeating a submission.
+            try { await Task.Run(() => CheckObstacle(google), token); }
+            catch (Exception readError) when (readError is ElementNotAvailableException or InvalidOperationException or COMException ||
+                readError is UserActionRequiredException { Reason: UserActionReason.Unspecified }) { }
+            throw;
+        }
+    }
+
+    private async Task LoginCoreAsync(bool google, Credentials credentials, Action checkpoint, CancellationToken token)
     {
         if (google)
         {
@@ -394,14 +475,18 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
                 string address = Address(false);
                 if (BrowserDetection.IsServiceAddress(false, address))
                 {
-                    var controls = LoginControls(Root());
+                    var controls = LoginControls(Root(), false);
                     if (BrowserDetection.HasLoginEvidence(false, address, controls)) return NaverLoginPage.Authenticated;
                     return BrowserDetection.HasSignInAction(controls) ? NaverLoginPage.SignedOut : NaverLoginPage.Service;
                 }
-                if (BrowserDetection.IsAuthenticationAddress(false, address) && FindInput(false, false) != null && FindInput(false, true) != null)
-                    return NaverLoginPage.FormReady;
+                if (BrowserDetection.IsAuthenticationAddress(false, address))
+                {
+                    CheckObstacle(false);
+                    if (FindInput(false, false) != null && FindInput(false, true) != null) return NaverLoginPage.FormReady;
+                }
             }
-            catch (Exception ex) when (ex is ElementNotAvailableException or COMException or InvalidOperationException or UserActionRequiredException)
+            catch (Exception ex) when (ex is ElementNotAvailableException or COMException or InvalidOperationException ||
+                ex is UserActionRequiredException { Reason: UserActionReason.Unspecified })
             { /* The initial CHZZK page and the Naver form replace their accessibility elements. */ }
             return NaverLoginPage.Loading;
         }, ct), async ct =>
@@ -411,9 +496,11 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
         }, token);
     }
 
-    private static BrowserControl[] LoginControls(AutomationElement root) => new[] { ControlType.Button, ControlType.Hyperlink, ControlType.MenuItem }
-        .SelectMany(type => Elements(root, type)).Where(InDocument).Where(e => e.Current.IsEnabled)
-        .Select(e => new BrowserControl(e.Current.Name, e.Current.AutomationId, e.Current.ClassName)).ToArray();
+    private BrowserControl[] LoginControls(AutomationElement root, bool google) => new[] { ControlType.Button, ControlType.Hyperlink, ControlType.MenuItem }
+        .SelectMany(type => Elements(root, type)).Where(e => InAllowedDocument(e,
+            google ? ["www.youtube.com", "youtube.com", "myaccount.google.com"] : ["chzzk.naver.com"]))
+        .Where(e => e.Current.IsEnabled)
+        .Select(e => new BrowserControl(e.Current.Name, Label: e.Current.LabeledBy?.Current.Name ?? "", Help: e.Current.HelpText)).ToArray();
 
     private async Task LoginGoogleAsync(Credentials credentials, Action checkpoint, CancellationToken token)
     {
@@ -430,7 +517,7 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
                 SavePhase(-1);
                 await Task.Run(() =>
                 {
-                    if (On("accounts.google.com")) Invoke(DocumentButton("^(다른 계정 사용|Use another account)$"));
+                    if (On("accounts.google.com")) Invoke(DocumentButton(BrowserRule.GoogleAccountChoiceV1));
                 }, ct);
             },
             async (markSubmitted, ct) =>
@@ -461,8 +548,7 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
         if (user != null && userName != null) Fill(user, userName, host);
         Fill(field, text, host);
         Focus(field);
-        if (!On(host) || Native.GetForegroundWindow() != window || !field.Current.HasKeyboardFocus)
-            throw new UserActionRequiredException("로그인 입력란의 포커스를 확인하지 못해 제출을 멈췄습니다.", loginInputPending: true);
+        DemandCredentialTarget(field, host);
         token.ThrowIfCancellationRequested();
         markSubmitted();
         Press(0x0D);
@@ -471,10 +557,32 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
     private AutomationElement? FindInput(bool google, bool password)
     {
         var root = Root();
-        return new[] { ControlType.Edit, ControlType.ComboBox }.SelectMany(type => Elements(root, type))
-            .FirstOrDefault(e => InDocument(e) && e.Current.IsEnabled &&
-                (password ? e.Current.IsPassword : BrowserDetection.IsUserInput(google, e.Current.Name,
-                    e.Current.AutomationId, e.Current.IsPassword, e.Current.HelpText, e.Current.LabeledBy?.Current.Name ?? "")));
+        var rule = google ? password ? BrowserRule.GooglePasswordV1 : BrowserRule.GoogleIdentifierV1 :
+            password ? BrowserRule.NaverPasswordV1 : BrowserRule.NaverIdentifierV1;
+        return SelectControl(new[] { ControlType.Edit, ControlType.ComboBox }.SelectMany(type => Elements(root, type)).ToArray(), rule,
+            password ? AutomationStage.Password : AutomationStage.Identifier,
+            document: e => InAllowedDocument(e, google ? "accounts.google.com" : "nid.naver.com"));
+    }
+
+    // Read-only support probe; it never retrieves input values or accepts credentials.
+    public Task<bool> LoginFormReadyAsync(bool google, CancellationToken token) => Task.Run(() =>
+    {
+        token.ThrowIfCancellationRequested();
+        return BrowserDetection.IsAuthenticationAddress(google, Address(false)) && FindInput(google, false) != null &&
+            (google || FindInput(false, true) != null);
+    }, token);
+
+    private void CheckObstacle(bool google)
+    {
+        if (!BrowserDetection.IsAuthenticationAddress(google, Address(false))) return;
+        var category = BrowserSemanticRules.Obstacle(Elements(Root(), ControlType.Text).Where(InDocument).Select(e => e.Current.Name));
+        if (category == AutomationFailure.None) return;
+        Diagnose(AutomationStage.LoginWait, BrowserRule.AccountEvidenceV1, category);
+        throw new UserActionRequiredException(category == AutomationFailure.AutomationBlocked
+            ? "서비스가 자동화 로그인을 차단했습니다. 전용 Brave에서 직접 로그인한 뒤 ‘다시 확인’을 눌러 주세요. 계정을 반복 제출하지 않습니다."
+            : "추가 인증 또는 캡차가 표시됐습니다. 전용 Brave에서 직접 완료한 뒤 ‘다시 확인’을 눌러 주세요.",
+            loginInputPending: journal.LoginPhases.GetValueOrDefault(google ? "google" : "naver") < 2,
+            reason: category == AutomationFailure.AutomationBlocked ? UserActionReason.AutomationBlocked : UserActionReason.Challenge);
     }
 
     private async Task<AutomationElement?> WaitForInputAsync(bool google, bool password, CancellationToken token)
@@ -490,6 +598,7 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
                     string address = Address();
                     if (BrowserDetection.IsServiceAddress(google, address)) return (Field: (AutomationElement?)null, Finished: true);
                     if (!BrowserDetection.IsAuthenticationAddress(google, address)) return (Field: (AutomationElement?)null, Finished: false);
+                    CheckObstacle(google);
                     var field = FindInput(google, password);
                     return (Field: field, Finished: field == null && google && !password && FindInput(true, true) != null);
                 }, token);
@@ -497,7 +606,11 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
                 if (observed.Finished) return null;
             }
             catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException)
-            { /* Google replaces the form and its labels while advancing to the next screen. */ }
+            {
+                Diagnose(password ? AutomationStage.Password : AutomationStage.Identifier,
+                    google ? password ? BrowserRule.GooglePasswordV1 : BrowserRule.GoogleIdentifierV1 : password ? BrowserRule.NaverPasswordV1 : BrowserRule.NaverIdentifierV1,
+                    AutomationFailure.ScreenReplaced);
+            }
             if (elapsed.Elapsed < TimeSpan.FromSeconds(60)) await Task.Delay(500, token);
         }
         await Task.Run(() =>
@@ -505,6 +618,9 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
             bool official = On(google ? "accounts.google.com" : "nid.naver.com");
             int inputs = new[] { ControlType.Edit, ControlType.ComboBox }.SelectMany(type => Elements(Root(), type)).Count(InDocument);
             report?.Invoke($"{(google ? "Google" : "네이버")} {(password ? "비밀번호" : "이메일·아이디")} 입력 점검: 공식 로그인 주소 확인={(official ? "예" : "아니요")}, 문서 입력란={inputs}개. 계정 값은 기록하지 않습니다.");
+            Diagnose(password ? AutomationStage.Password : AutomationStage.Identifier,
+                google ? password ? BrowserRule.GooglePasswordV1 : BrowserRule.GoogleIdentifierV1 : password ? BrowserRule.NaverPasswordV1 : BrowserRule.NaverIdentifierV1,
+                official ? AutomationFailure.Timeout : AutomationFailure.UnsafeTarget, inputs);
         }, token);
         return null;
     }
@@ -522,35 +638,16 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
                     var address = Address(allowFocus);
                     if (!BrowserDetection.IsServiceAddress(google, address)) return false;
                     var root = Root();
-                    var controls = LoginControls(root);
+                    var controls = LoginControls(root, google);
                     if (BrowserDetection.HasLoginEvidence(google, address, controls))
                     {
                         return true;
-                    }
-                    if (!google && allowFocus)
-                    {
-                        // CHZZK's profile button has an empty accessible name until focus/hover
-                        // renders its localized tooltip. Probe focus only; never click unknown buttons.
-                        var previous = AutomationElement.FocusedElement;
-                        try
-                        {
-                            foreach (var button in Elements(root, ControlType.Button).Where(InDocument)
-                                .Where(e => e.Current.IsEnabled && e.Current.IsKeyboardFocusable && string.IsNullOrWhiteSpace(e.Current.Name)).Take(16))
-                            {
-                                Focus(button); Thread.Sleep(120);
-                                if (BrowserDetection.HasLoginEvidence(false, Address(), [new BrowserControl(button.Current.Name, button.Current.AutomationId)])) return true;
-                            }
-                        }
-                        finally
-                        {
-                            if (previous != null)
-                                try { previous.SetFocus(); } catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException) { }
-                        }
                     }
                     return false;
                 }, token);
                 if (detected)
                 {
+                    Diagnose(AutomationStage.LoginEvidence, BrowserRule.AccountEvidenceV1, AutomationFailure.None, 1);
                     if (allowFocus) await VerifiedLoginCleanup.RunAsync(ct => DismissPasswordSavePromptAsync(ct), report, token);
                     return true;
                 }
@@ -564,85 +661,42 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
         return false;
     }
 
+    // Opt-in support probes use exactly the same allowlisted schema as persistent diagnostics.
+    // Raw accessibility names (which can contain account identities) never leave this adapter.
+    private string DiagnosticRecord(AutomationStage stage, BrowserRule rule, AutomationFailure category, int candidates) =>
+        AutomationDiagnostics.Serialize(typeof(BrowserAutomation).Assembly.GetName().Version?.ToString(),
+            journal.BraveExecutable == null ? null : FileVersionInfo.GetVersionInfo(journal.BraveExecutable).FileVersion,
+            stage, rule, category, 1, candidates);
+
     public Task<string> ExtensionDiagnosticAsync(CancellationToken token) => Task.Run(() =>
     {
         token.ThrowIfCancellationRequested();
-        string address = Address(false);
-        bool official = IsTrustedAddress(address, "chromewebstore.google.com");
-        var output = new List<string> { $"Official store={official}; requestedDecibel={official && address.Contains("/" + SetupCatalog.DecibelId, StringComparison.Ordinal)}" };
-        if (!official) return string.Join(Environment.NewLine, output);
-        var root = Root();
-        output.Add($"Native password save prompt={BrowserDetection.HasPasswordSavePrompt(NativePromptControls(root))}");
-        foreach (var type in new[] { ControlType.Button, ControlType.Hyperlink })
-        {
-            var elements = Elements(root, type).ToArray();
-            output.Add($"{type.ProgrammaticName}: visible={elements.Length}; inDocument={elements.Count(InDocument)}");
-            foreach (var element in elements.Where(e => Regex.IsMatch(e.Current.Name, "Brave|Chrome|추가|Add to", RegexOptions.IgnoreCase)))
-                output.Add($"Store candidate: name={element.Current.Name}; enabled={element.Current.IsEnabled}; document={InDocument(element)}");
-        }
-        output.Add($"Selected Add button={DocumentButton("^(Brave에 추가|Chrome에 추가|Add to Brave|Add to Chrome)$", includeOffscreen: true) != null}");
-        foreach (AutomationElement element in root.FindAll(TreeScope.Descendants, Condition.TrueCondition))
-            if (Regex.IsMatch(element.Current.Name, "Brave에 추가|Chrome에 추가|Add to Brave|Add to Chrome", RegexOptions.IgnoreCase))
-                output.Add($"Add candidate: type={element.Current.ControlType.ProgrammaticName}; name={element.Current.Name}; enabled={element.Current.IsEnabled}; offscreen={element.Current.IsOffscreen}; focusable={element.Current.IsKeyboardFocusable}; document={InDocument(element)}");
-        foreach (var element in Elements(root, ControlType.Button).Where(e => !InDocument(e) && Regex.IsMatch(e.Current.Name, "저장|취소|나중에|안함|안 함|Never|Save|Cancel", RegexOptions.IgnoreCase)))
-            output.Add($"Native prompt candidate: name={element.Current.Name}; enabled={element.Current.IsEnabled}");
-        return string.Join(Environment.NewLine, output);
+        if (!BrowserDetection.IsStoreItemAddress(Address(false), SetupCatalog.DecibelId))
+            return DiagnosticRecord(AutomationStage.Extension, BrowserRule.StoreAddV1, AutomationFailure.UnsafeTarget, 0);
+        var controls = new[] { ControlType.Button, ControlType.Hyperlink }.SelectMany(type => Elements(Root(), type, false));
+        var selection = BrowserSemanticRules.Select(controls.Select(e => Describe(e, InAllowedDocument(e, "chromewebstore.google.com"))), BrowserRule.StoreAddV1, true);
+        return DiagnosticRecord(AutomationStage.Extension, BrowserRule.StoreAddV1, selection.State == SelectionState.Unique ? AutomationFailure.None :
+            selection.State == SelectionState.Ambiguous ? AutomationFailure.AmbiguousCandidates : AutomationFailure.MissingCandidate, selection.Count);
     }, token);
 
     public Task<string> LoginDiagnosticAsync(CancellationToken token) => Task.Run(() =>
     {
         token.ThrowIfCancellationRequested();
-        var root = Root();
-        string displayed = ReadValue(AddressBar());
-        var output = new List<string>
-        {
-            $"Omnibox: length={displayed.Length}; schemeVisible={displayed.Contains("://", StringComparison.Ordinal)}; schemeAtStart={displayed.StartsWith("https://", StringComparison.OrdinalIgnoreCase)}; trustedGoogle={IsTrustedAddress(displayed, "accounts.google.com")}; containsGoogleHost={displayed.Contains("accounts.google.com", StringComparison.OrdinalIgnoreCase)}; whitespaceAtEdge={displayed != displayed.Trim()}"
-        };
-        var documents = Elements(root, ControlType.Document).ToArray();
-        output.Add($"UIA documents={documents.Length}; fullHttpsValues={documents.Count(d => Uri.TryCreate(ReadValue(d), UriKind.Absolute, out var uri) && uri.Scheme == "https")}");
-        var full = BrowserDocumentAddress.Read(window, displayed, output.Add);
-        output.Add($"MSAA trustedGoogle={IsTrustedAddress(full, "accounts.google.com")}; trustedYouTube={BrowserDetection.IsServiceAddress(true, full)}");
-        output.Add($"Resolved address trustedGoogle={IsTrustedAddress(Address(false), "accounts.google.com")}");
-        string resolved = Address(false);
-        output.Add($"Service page: chzzk={BrowserDetection.IsServiceAddress(false, resolved)}; youtube={BrowserDetection.IsServiceAddress(true, resolved)}");
-        if (BrowserDetection.IsServiceAddress(false, resolved) || BrowserDetection.IsServiceAddress(true, resolved))
-            foreach (bool visibleOnly in new[] { true, false })
-            {
-                var controls = new[] { ControlType.Button, ControlType.Hyperlink, ControlType.MenuItem }
-                    .SelectMany(type => Elements(root, type, visibleOnly)).Where(InDocument).Where(e => e.Current.IsEnabled).ToArray();
-                var evidence = controls.Select(e => new BrowserControl(e.Current.Name, e.Current.AutomationId, e.Current.ClassName)).ToArray();
-                output.Add($"Service controls: visibleOnly={visibleOnly}; count={controls.Length}; chzzkEvidence={BrowserDetection.HasLoginEvidence(false, resolved, evidence)}; youtubeEvidence={BrowserDetection.HasLoginEvidence(true, resolved, evidence)}; unnamed={controls.Count(e => string.IsNullOrWhiteSpace(e.Current.Name))}; profileClass={controls.Count(e => e.Current.ClassName.Contains("profile", StringComparison.OrdinalIgnoreCase))}");
-            }
-        if (BrowserDetection.IsServiceAddress(false, resolved))
-            foreach (var type in new[] { ControlType.Button, ControlType.Hyperlink, ControlType.Image, ControlType.Group, ControlType.Text })
-            {
-                var nodes = Elements(root, type, visibleOnly: false).Where(InDocument).ToArray();
-                output.Add($"CHZZK label evidence: type={type.ProgrammaticName}; name={nodes.Count(e => BrowserDetection.HasLoginEvidence(false, resolved, [new BrowserControl(e.Current.Name)]))}; help={nodes.Count(e => BrowserDetection.HasLoginEvidence(false, resolved, [new BrowserControl(e.Current.HelpText)]))}; profileClass={nodes.Count(e => e.Current.ClassName.Contains("profile", StringComparison.OrdinalIgnoreCase))}");
-            }
-        var fields = new[] { ControlType.Edit, ControlType.ComboBox }.SelectMany(type => Elements(root, type)).Where(InDocument).ToArray();
-        output.Add($"Document inputs={fields.Length}; Google identifier matches={fields.Count(e => BrowserDetection.IsUserInput(true, e.Current.Name, e.Current.AutomationId, e.Current.IsPassword, e.Current.HelpText, e.Current.LabeledBy?.Current.Name ?? ""))}; password inputs={fields.Count(e => e.Current.IsPassword)}");
-        for (int i = 0; i < fields.Length; i++)
-        {
-            var field = fields[i];
-            output.Add($"Input {i}: enabled={field.Current.IsEnabled}; focusable={field.Current.IsKeyboardFocusable}; password={field.Current.IsPassword}; identifier={BrowserDetection.IsUserInput(true, field.Current.Name, field.Current.AutomationId, field.Current.IsPassword, field.Current.HelpText, field.Current.LabeledBy?.Current.Name ?? "")}");
-        }
-        output.Add($"Selected identifier={FindInput(true, false) != null}; selected password={FindInput(true, true) != null}");
-        return string.Join(Environment.NewLine, output);
+        string address = Address(false);
+        bool google = BrowserDetection.IsServiceAddress(true, address);
+        if (!google && !BrowserDetection.IsServiceAddress(false, address))
+            return DiagnosticRecord(AutomationStage.LoginEvidence, BrowserRule.AccountEvidenceV1, AutomationFailure.UnsafeTarget, 0);
+        bool evidence = BrowserDetection.HasLoginEvidence(google, address, LoginControls(Root(), google));
+        return DiagnosticRecord(AutomationStage.LoginEvidence, BrowserRule.AccountEvidenceV1,
+            evidence ? AutomationFailure.None : AutomationFailure.MissingCandidate, evidence ? 1 : 0);
     }, token);
 
     public async Task<string> DiagnosticAsync(CancellationToken token)
     {
         await NavigateAsync("https://chromewebstore.google.com/detail/" + SetupCatalog.DecibelId, token);
         await Task.Delay(5000, token);
-        return await Task.Run(() =>
-        {
-            var address = AddressBar();
-            var add = DocumentButton("^(Brave에 추가|Chrome에 추가|Add to Brave|Add to Chrome)$");
-            var buttons = string.Join(" | ", Elements(Root(), ControlType.Button).Select(e => e.Current.Name).Take(35));
-            return $"주소창 UIA: {address.Current.Name}\n공식 스토어 주소 확인: {On("chromewebstore.google.com")}\n확장 설치 버튼 UIA: {add?.Current.Name ?? "미노출 / 수동 설치 필요"}\n버튼 진단: {buttons}";
-        }, token);
+        return await ExtensionDiagnosticAsync(token);
     }
-
     private static class Native
     {
         [StructLayout(LayoutKind.Sequential)] internal struct Keyboard { public ushort Key, Scan; public uint Flags, Time; public IntPtr Extra; }

@@ -5,7 +5,7 @@ using PCBangSetup.Core;
 namespace PCBangSetup.App.Services;
 
 public enum ExtensionInstallationState { Unknown, NotInstalled, Enabled, Disabled }
-public sealed record BrowserControl(string Name, string Id = "", string ClassName = "");
+public sealed record BrowserControl(string Name, string Id = "", string ClassName = "", string Label = "", string Help = "");
 public sealed record BrowserPromptControl(string Name, bool Button = false, bool InDocument = false, bool Visible = true, bool Enabled = true);
 
 /// <summary>Detection rules shared by the browser adapter and regression tests. No credentials are read.</summary>
@@ -119,14 +119,14 @@ public static class BrowserDetection
 
     public static bool IsUserInput(bool google, string name, string id, bool password, string help = "", string label = "")
     {
-        if (password) return false;
-        string description = string.Join(" ", name, id, help, label);
-        // An email-delivered OTP also contains the word email. Never type an account into it.
-        if (Regex.IsMatch(description, "인증.?코드|확인.?코드|일회용|verification.?code|one.?time|(^|[^a-z])(otp|totp|code)([^a-z]|$)", RegexOptions.IgnoreCase)) return false;
-        return google
-            ? id == "identifierId" || Regex.IsMatch(string.Join(" ", name, help, label), "이메일|휴대전화|Email|phone", RegexOptions.IgnoreCase)
-            : id == "id" || Regex.IsMatch(string.Join(" ", name, help, label), "아이디|전화번호|Username|ID", RegexOptions.IgnoreCase);
+        return BrowserSemanticRules.Select([new SemanticControl(SemanticRole.Edit, name, id, help, label, Password: password)],
+            google ? BrowserRule.GoogleIdentifierV1 : BrowserRule.NaverIdentifierV1).State == SelectionState.Unique;
     }
+
+    public static bool IsStoreItemAddress(string address, string id) =>
+        Regex.IsMatch(id, "^[a-p]{32}$") && BrowserAutomation.IsTrustedAddress(address, "chromewebstore.google.com") &&
+        new Uri(address).AbsolutePath.StartsWith("/detail/", StringComparison.Ordinal) &&
+        new Uri(address).AbsolutePath.TrimEnd('/').Split('/')[^1] == id;
 
     // Chromium may omit the leading scheme while leaving an unescaped https://
     // continuation URL in the query. Only the beginning identifies the page scheme.
@@ -144,24 +144,21 @@ public static class BrowserDetection
     }
 
     public static bool HasSignInAction(IEnumerable<BrowserControl> controls) => controls.Any(control =>
-        Regex.IsMatch(Regex.Replace(control.Name, @"\s+", " ").Trim(),
-            "^(로그인|로그인하기|로그인 하기|로그인하세요|Log in|Sign in)$", RegexOptions.IgnoreCase));
+        new[] { control.Name, control.Label, control.Help }.Any(text => Regex.IsMatch(BrowserSemanticRules.Normalize(text),
+            "^(로그인|로그인하기|로그인 하기|로그인하세요|Log in|Sign in)$", RegexOptions.IgnoreCase)));
 
     public static bool HasLoginEvidence(bool google, string address, IEnumerable<BrowserControl> controls)
     {
         if (!IsServiceAddress(google, address)) return false;
         var observed = controls.ToArray();
-        static string Normalize(string text) => Regex.Replace(text, @"\s+", " ").Trim();
-        bool Match(string pattern) => observed.Any(control => Regex.IsMatch(Normalize(control.Name), pattern, RegexOptions.IgnoreCase));
+        bool Match(string pattern) => observed.Any(control => new[] { control.Name, control.Label, control.Help }
+            .Any(text => Regex.IsMatch(BrowserSemanticRules.Normalize(text), pattern, RegexOptions.IgnoreCase)));
         // A visible sign-in action contradicts an account icon; never use page titles or channel avatars.
         if (HasSignInAction(observed)) return false;
         if (Match("^(로그아웃|Log out|Sign out)$")) return true;
         if (google)
             return Match("^(Google 계정:|Google Account:)") ||
-                   Match("^(계정|계정 메뉴|계정 메뉴 열기|Account|Account menu|Open account menu|내 계정|My account)$") ||
-                   observed.Any(control => control.Id == "avatar-btn");
-        return Match("^(내 프로필|내 정보|내 메뉴|마이페이지|마이 페이지|프로필|프로필 메뉴|프로필 메뉴 열기|사용자 프로필|사용자 메뉴|유저 메뉴|My profile|My page|Profile menu|Open profile menu|User menu)$") ||
-            observed.Any(control => control.ClassName.Split(' ', StringSplitOptions.RemoveEmptyEntries)
-                .Any(name => name.StartsWith("_profile_button_mzph5_", StringComparison.Ordinal)));
+                   Match("^(계정|계정 메뉴|계정 메뉴 열기|Account|Account menu|Open account menu|내 계정|My account)$");
+        return Match("^(내 프로필|내 정보|내 메뉴|마이페이지|마이 페이지|프로필 메뉴|프로필 메뉴 열기|사용자 프로필|사용자 메뉴|유저 메뉴|My profile|My page|Profile menu|Open profile menu|User menu)$");
     }
 }

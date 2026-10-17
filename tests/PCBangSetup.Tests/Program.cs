@@ -9,6 +9,9 @@ using PCBangSetup.Core;
 
 if (args.Length == 2 && args[0] == "--probe-progress-overlay") return await ProgressOverlayProbe.RunAsync(args[1]);
 
+if (args.Length == 1 && args[0] == "--probe-semantic-v16") return await SemanticBrowserProbe.RunAsync();
+if (args.Length == 2 && args[0] == "--cleanup-semantic-probe") return await SemanticBrowserProbe.CleanupAsync(args[1]);
+
 if (args.Length == 1 && args[0] == "--probe-chzzk-entry")
 {
     var localRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PCBangSetup");
@@ -801,7 +804,7 @@ Test("YouTube account controls and CHZZK profile labels confirm the intended ser
 {
     foreach (var name in new[] { "계정", "Account menu", "Google 계정: 테스트", "Google Account: Test", "  계정\n메뉴  " })
         Check(BrowserDetection.HasLoginEvidence(true, "https://www.youtube.com/", [new BrowserControl(name)]), name);
-    Check(BrowserDetection.HasLoginEvidence(true, "https://www.youtube.com/", [new BrowserControl("", "avatar-btn")]));
+    Check(!BrowserDetection.HasLoginEvidence(true, "https://www.youtube.com/", [new BrowserControl("", "avatar-btn")]));
     foreach (var name in new[] { "사용자 프로필", "내 정보", "프로필 메뉴 열기", "My profile", "로그아웃" })
         Check(BrowserDetection.HasLoginEvidence(false, "https://chzzk.naver.com/", [new BrowserControl(name)]), name);
 });
@@ -1018,10 +1021,11 @@ AsyncTest("An already-open Google password page and an existing login skip email
     await GoogleLoginFlow.RunAsync(0, _ => throw new Exception("No checkpoint for existing login"), _ => Task.FromResult(true),
         _ => throw new Exception("No navigation for existing login"), (_, _) => throw new Exception("No email input"), (_, _) => throw new Exception("No password input"), CancellationToken.None);
 });
-Test("CHZZK's otherwise unlabeled toolbar profile is distinguished from channel profiles", () =>
+Test("Generated CHZZK classes alone never prove login; semantic labels survive CSS changes", () =>
 {
-    Check(BrowserDetection.HasLoginEvidence(false, "https://chzzk.naver.com/", [new BrowserControl("", "", "_container_xyz_1 _profile_button_mzph5_36")]));
+    Check(!BrowserDetection.HasLoginEvidence(false, "https://chzzk.naver.com/", [new BrowserControl("", "", "_container_xyz_1 _profile_button_mzph5_36")]));
     Check(!BrowserDetection.HasLoginEvidence(false, "https://chzzk.naver.com/", [new BrowserControl("", "", "_profile_button_8vhvj_1810")]));
+    Check(BrowserDetection.HasLoginEvidence(false, "https://chzzk.naver.com/", [new BrowserControl("내 프로필", "changed-id", "_profile_button_new_99")]));
     Check(!BrowserDetection.HasLoginEvidence(false, "https://chzzk.naver.com/", [new BrowserControl("로그인"), new BrowserControl("", "", "_profile_button_mzph5_36")]));
 });
 AsyncTest("Extension permissions can appear late and are confirmed once before registration completes", async () =>
@@ -1430,6 +1434,8 @@ AsyncTest("A locked portable download retains recovery state until the next clea
     Check((await engine.CleanupAsync([store.Load(journal.Id)])).Count == 0 && store.Load(journal.Id).Cleaned);
     Check(!Directory.Exists(downloads));
 });
+
+SemanticRegressionTests.Register(Test, AsyncTest, Area, Store);
 
 int failed = 0;
 try

@@ -59,6 +59,17 @@ public sealed class SetupCoordinator
                     }
                     catch (UserActionRequiredException ex)
                     {
+                        AutomationDiagnostics.Append(store.SessionPath(Journal), Journal.BraveExecutable,
+                            step.Id is "google" or "naver" ? AutomationStage.LoginWait : SetupCatalog.Extensions.ContainsKey(step.Id) ? AutomationStage.Extension : AutomationStage.Setup,
+                            step.Id is "google" or "naver" ? BrowserRule.AccountEvidenceV1 : SetupCatalog.Extensions.ContainsKey(step.Id) ? BrowserRule.StoreAddV1 : BrowserRule.WorkflowV1,
+                            ex.Reason switch
+                            {
+                                UserActionReason.AmbiguousScreen => AutomationFailure.AmbiguousCandidates,
+                                UserActionReason.Challenge => AutomationFailure.Challenge,
+                                UserActionReason.AutomationBlocked => AutomationFailure.AutomationBlocked,
+                                UserActionReason.UnsafeTarget => AutomationFailure.UnsafeTarget,
+                                _ => AutomationFailure.UserActionRequired
+                            });
                         continuation = new TaskCompletionSource<Continuation>(TaskCreationOptions.RunContinuationsAsynchronously);
                         WaitingStepId = step.Id;
                         Update(step.Id, StepState.WaitingForUser, ex.Message);
@@ -184,12 +195,21 @@ public sealed class SetupCoordinator
         for (int attempt = 0; ; attempt++)
         {
             try { await RunStepAsync(id, vault, resume, token); return; }
+            catch (Exception ex) when (SetupCatalog.Extensions.ContainsKey(id) &&
+                ex is System.Windows.Automation.ElementNotAvailableException or InvalidOperationException or System.Runtime.InteropServices.COMException)
+            {
+                AutomationDiagnostics.Append(store.SessionPath(Journal!), Journal!.BraveExecutable, AutomationStage.Extension,
+                    BrowserRule.StoreAddV1, AutomationFailure.UnsupportedStructure, attempt + 1);
+                throw new UserActionRequiredException("확장 스토어 화면이 반복해서 바뀌어 자동 설치를 확인하지 못했습니다. 전용 Brave에서 해당 확장을 직접 설치한 뒤 ‘다시 확인’을 눌러 주세요.");
+            }
             catch (System.Windows.Automation.ElementNotAvailableException) when (id is "naver" or "google")
             {
                 bool inputPending = Journal!.LoginPhases.GetValueOrDefault(id) < 2;
-                if (id == "naver" && inputPending && attempt < 3)
+                AutomationDiagnostics.Append(store.SessionPath(Journal), Journal.BraveExecutable, AutomationStage.LoginWait,
+                    BrowserRule.AccountEvidenceV1, AutomationFailure.ScreenReplaced, attempt + 1);
+                if (inputPending && attempt < 3)
                 {
-                    Update(id, StepState.Running, "치지직·네이버 화면이 전환되어 입력 준비를 자동으로 다시 확인합니다. 비밀번호는 아직 제출하지 않았습니다.");
+                    Update(id, StepState.Running, "로그인 화면이 전환되어 입력 준비를 자동으로 다시 확인합니다. 비밀번호는 아직 제출하지 않았습니다.");
                     await Task.Delay(500, token);
                     continue;
                 }
