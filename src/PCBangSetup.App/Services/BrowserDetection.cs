@@ -115,6 +115,12 @@ public static class BrowserDetection
             : id == "id" || Regex.IsMatch(string.Join(" ", name, help, label), "아이디|전화번호|Username|ID", RegexOptions.IgnoreCase);
     }
 
+    // Chromium may omit the leading scheme while leaving an unescaped https://
+    // continuation URL in the query. Only the beginning identifies the page scheme.
+    public static bool HasLeadingWebScheme(string displayed) =>
+        displayed.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+        displayed.StartsWith("http://", StringComparison.OrdinalIgnoreCase);
+
     public static bool DocumentAddressMatches(string displayed, string full)
     {
         if (!Uri.TryCreate(full, UriKind.Absolute, out var uri) || uri.Scheme != "https" || !uri.IsDefaultPort || !string.IsNullOrEmpty(uri.UserInfo)) return false;

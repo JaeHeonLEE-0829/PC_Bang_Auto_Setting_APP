@@ -26,6 +26,16 @@ if (args.Length == 1 && args[0] == "--verify-installed-signatures")
 }
 
 var tests = new List<(string Name, Func<Task> Run)>();
+if (args.Length == 2 && args[0] == "--diagnose-session-browser")
+{
+    var localRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PCBangSetup");
+    var localStore = new JournalStore(Path.Combine(localRoot, "Sessions"), WindowsSecurity.JournalKey(localRoot));
+    var localJournal = localStore.Load(args[1]);
+    if (localJournal.Cleaned) throw new InvalidOperationException("The selected session is already cleaned.");
+    using var diagnosticStop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    Console.WriteLine(await new BrowserAutomation(localJournal, localStore).LoginDiagnosticAsync(diagnosticStop.Token));
+    return 0;
+}
 void Test(string name, Action run) => tests.Add((name, () => { run(); return Task.CompletedTask; }));
 void AsyncTest(string name, Func<Task> run) => tests.Add((name, run));
 void Check(bool result, string message = "Assertion failed") { if (!result) throw new Exception(message); }
@@ -43,6 +53,19 @@ var data = new VaultData { Name = "테스트 세팅", Naver = new Credentials("n
 var vault = new VaultService();
 var encrypted = vault.Encrypt(data, password);
 
+Test("Elided browser schemes are not inferred from continuation query URLs", () =>
+{
+    const string displayed = "accounts.google.com/v3/signin/identifier?continue=https://www.youtube.com/";
+    Check(displayed.Contains("://", StringComparison.Ordinal));
+    Check(!BrowserDetection.HasLeadingWebScheme(displayed));
+    Check(!BrowserAutomation.IsTrustedAddress(displayed, "accounts.google.com"));
+    Check(BrowserDetection.DocumentAddressMatches(displayed, "https://" + displayed));
+    Check(BrowserDetection.HasLeadingWebScheme("https://" + displayed));
+    Check(BrowserDetection.HasLeadingWebScheme("HTTPS://accounts.google.com/"));
+    Check(BrowserDetection.HasLeadingWebScheme("http://accounts.google.com/"));
+    foreach (var address in new[] { "", "example.test/?https://accounts.google.com/", " https://accounts.google.com/", "javascript:https://accounts.google.com/" })
+        Check(!BrowserDetection.HasLeadingWebScheme(address));
+});
 Test("Vault round trip preserves Unicode credentials", () => Check(vault.Decrypt(encrypted, password) == data));
 Test("Existing vault payloads use the requested default AnyDesk address", () =>
 {

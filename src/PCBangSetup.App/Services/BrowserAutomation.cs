@@ -94,7 +94,7 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
     {
         var address = AddressBar();
         var text = ReadValue(address);
-        if (text.Contains("://", StringComparison.Ordinal)) return text;
+        if (BrowserDetection.HasLeadingWebScheme(text)) return text;
         foreach (var document in Elements(Root(), ControlType.Document))
         {
             // Chromium exposes a document's full URL through its value when the provider supports it.
@@ -116,7 +116,7 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
                 Thread.Sleep(50);
                 var currentAddress = AddressBar();
                 text = ReadValue(currentAddress);
-                if (text.Contains("://", StringComparison.Ordinal)) break;
+                if (BrowserDetection.HasLeadingWebScheme(text)) break;
             }
         }
         finally
@@ -441,6 +441,31 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
         }
         return false;
     }
+
+    public Task<string> LoginDiagnosticAsync(CancellationToken token) => Task.Run(() =>
+    {
+        token.ThrowIfCancellationRequested();
+        var root = Root();
+        string displayed = ReadValue(AddressBar());
+        var output = new List<string>
+        {
+            $"Omnibox: length={displayed.Length}; schemeVisible={displayed.Contains("://", StringComparison.Ordinal)}; schemeAtStart={displayed.StartsWith("https://", StringComparison.OrdinalIgnoreCase)}; trustedGoogle={IsTrustedAddress(displayed, "accounts.google.com")}; containsGoogleHost={displayed.Contains("accounts.google.com", StringComparison.OrdinalIgnoreCase)}; whitespaceAtEdge={displayed != displayed.Trim()}"
+        };
+        var documents = Elements(root, ControlType.Document).ToArray();
+        output.Add($"UIA documents={documents.Length}; fullHttpsValues={documents.Count(d => Uri.TryCreate(ReadValue(d), UriKind.Absolute, out var uri) && uri.Scheme == "https")}");
+        var full = BrowserDocumentAddress.Read(window, displayed, output.Add);
+        output.Add($"MSAA trustedGoogle={IsTrustedAddress(full, "accounts.google.com")}; trustedYouTube={BrowserDetection.IsServiceAddress(true, full)}");
+        output.Add($"Resolved address trustedGoogle={IsTrustedAddress(Address(false), "accounts.google.com")}");
+        var fields = new[] { ControlType.Edit, ControlType.ComboBox }.SelectMany(type => Elements(root, type)).Where(InDocument).ToArray();
+        output.Add($"Document inputs={fields.Length}; Google identifier matches={fields.Count(e => BrowserDetection.IsUserInput(true, e.Current.Name, e.Current.AutomationId, e.Current.IsPassword, e.Current.HelpText, e.Current.LabeledBy?.Current.Name ?? ""))}; password inputs={fields.Count(e => e.Current.IsPassword)}");
+        for (int i = 0; i < fields.Length; i++)
+        {
+            var field = fields[i];
+            output.Add($"Input {i}: enabled={field.Current.IsEnabled}; focusable={field.Current.IsKeyboardFocusable}; password={field.Current.IsPassword}; identifier={BrowserDetection.IsUserInput(true, field.Current.Name, field.Current.AutomationId, field.Current.IsPassword, field.Current.HelpText, field.Current.LabeledBy?.Current.Name ?? "")}");
+        }
+        output.Add($"Selected identifier={FindInput(true, false) != null}; selected password={FindInput(true, true) != null}");
+        return string.Join(Environment.NewLine, output);
+    }, token);
 
     public async Task<string> DiagnosticAsync(CancellationToken token)
     {
