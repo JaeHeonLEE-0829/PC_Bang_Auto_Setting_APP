@@ -6,10 +6,23 @@ namespace PCBangSetup.App.Services;
 
 public enum ExtensionInstallationState { Unknown, NotInstalled, Enabled, Disabled }
 public sealed record BrowserControl(string Name, string Id = "", string ClassName = "");
+public sealed record BrowserPromptControl(string Name, bool Button = false, bool InDocument = false, bool Visible = true, bool Enabled = true);
 
 /// <summary>Detection rules shared by the browser adapter and regression tests. No credentials are read.</summary>
 public static class BrowserDetection
 {
+    public static bool HasPasswordSavePrompt(IEnumerable<BrowserPromptControl> controls)
+    {
+        var native = controls.Where(c => !c.InDocument && c.Visible).ToArray();
+        bool title = native.Any(c => !c.Button && Regex.IsMatch(c.Name.Trim(),
+            "^(비밀번호(?:를)?\\s*(?:저장|업데이트)(?:하시겠습니까|할까요)?\\s*\\??|(?:Save|Update)\\s+(?:your\\s+)?password\\s*\\??)$", RegexOptions.IgnoreCase));
+        bool save = native.Any(c => c.Button && c.Enabled && Regex.IsMatch(c.Name.Trim(),
+            "^(저장|저장하기|비밀번호 저장|업데이트|Save|Save password|Update)$", RegexOptions.IgnoreCase));
+        bool cancel = native.Any(c => c.Button && c.Enabled && Regex.IsMatch(c.Name.Trim(),
+            "^(취소|나중에|사용 안함|사용 안 함|저장 안함|저장 안 함|저장하지 않음|안 함|안함|아니요|Cancel|Not now|Never|No thanks)$", RegexOptions.IgnoreCase));
+        return title && save && cancel;
+    }
+
     public static ExtensionInstallationState ReadExtension(string profile, string id)
     {
         if (!Regex.IsMatch(id, "^[a-p]{32}$")) throw new ArgumentException("Invalid extension ID.", nameof(id));

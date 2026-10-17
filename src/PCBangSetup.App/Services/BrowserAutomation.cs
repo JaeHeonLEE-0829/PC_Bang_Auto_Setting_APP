@@ -60,11 +60,11 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
         return AutomationElement.FromHandle(window);
     }
 
-    private static IEnumerable<AutomationElement> Elements(AutomationElement root, ControlType type)
+    private static IEnumerable<AutomationElement> Elements(AutomationElement root, ControlType type, bool visibleOnly = true)
     {
-        var collection = root.FindAll(TreeScope.Descendants, new AndCondition(
-            new PropertyCondition(AutomationElement.ControlTypeProperty, type),
-            new PropertyCondition(AutomationElement.IsOffscreenProperty, false)));
+        Condition condition = new PropertyCondition(AutomationElement.ControlTypeProperty, type);
+        if (visibleOnly) condition = new AndCondition(condition, new PropertyCondition(AutomationElement.IsOffscreenProperty, false));
+        var collection = root.FindAll(TreeScope.Descendants, condition);
         foreach (AutomationElement element in collection) yield return element;
     }
 
@@ -153,6 +153,8 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
     private void Focus(AutomationElement element)
     {
         Native.SetForegroundWindow(window);
+        if (element.Current.IsOffscreen && element.TryGetCurrentPattern(ScrollItemPattern.Pattern, out var scroll))
+            ((ScrollItemPattern)scroll).ScrollIntoView();
         element.SetFocus();
         for (int attempt = 0; attempt < 6 && (Native.GetForegroundWindow() != window || !element.Current.HasKeyboardFocus); attempt++)
             Thread.Sleep(50);
@@ -201,11 +203,12 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
         TypeLiteral(text, field);
     }
 
-    private AutomationElement? DocumentButton(string pattern)
+    private AutomationElement? DocumentButton(string pattern, bool includeOffscreen = false)
     {
         foreach (var type in new[] { ControlType.Button, ControlType.Hyperlink })
         {
-            var match = Elements(Root(), type).FirstOrDefault(e => InDocument(e) && e.Current.IsEnabled && Regex.IsMatch(e.Current.Name.Trim(), pattern, RegexOptions.IgnoreCase));
+            var match = Elements(Root(), type, visibleOnly: !includeOffscreen).FirstOrDefault(e => InDocument(e) && e.Current.IsEnabled &&
+                (!includeOffscreen || e.Current.IsKeyboardFocusable) && Regex.IsMatch(e.Current.Name.Trim(), pattern, RegexOptions.IgnoreCase));
             if (match != null) return match;
         }
         return null;
@@ -217,9 +220,36 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
         ((InvokePattern)pattern).Invoke(); return true;
     }
 
+    private static BrowserPromptControl[] NativePromptControls(AutomationElement root)
+    {
+        var types = new[] { ControlType.Text, ControlType.Window, ControlType.Pane, ControlType.Group, ControlType.Button };
+        return types.SelectMany(type => Elements(root, type)).Where(e => !InDocument(e))
+            .Select(e => new BrowserPromptControl(e.Current.Name, e.Current.ControlType == ControlType.Button,
+                Visible: !e.Current.IsOffscreen, Enabled: e.Current.IsEnabled)).ToArray();
+    }
+
+    public Task<bool> DismissPasswordSavePromptAsync(CancellationToken token) => Task.Run(DismissPasswordSavePrompt, token);
+
+    private bool DismissPasswordSavePrompt()
+    {
+        if (!BrowserDetection.HasPasswordSavePrompt(NativePromptControls(Root()))) return false;
+        Native.SetForegroundWindow(window);
+        if (Native.GetForegroundWindow() != window)
+            throw new UserActionRequiredException("전용 Brave의 비밀번호 저장 창을 취소한 뒤 다시 확인해 주세요.");
+        // Escape dismisses this identified browser-native prompt without saving a
+        // credential or changing the site's password-saving preference.
+        Press(0x1B);
+        Thread.Sleep(150);
+        if (BrowserDetection.HasPasswordSavePrompt(NativePromptControls(Root())))
+            throw new UserActionRequiredException("비밀번호 저장 창이 남아 있습니다. 저장하지 않고 취소한 뒤 다시 확인해 주세요.");
+        report?.Invoke("Brave 비밀번호 저장 안내를 취소했습니다. 브라우저에 비밀번호를 저장하지 않습니다.");
+        return true;
+    }
+
     public async Task InstallExtensionAsync(string id, bool resume, CancellationToken token)
     {
         if (await ExtensionInstalledAsync(id, token)) return;
+        await Task.Run(() => DismissPasswordSavePrompt(), token);
         // Rechecking may start on an unrelated tab. Always bring the requested store item back.
         await NavigateAsync("https://chromewebstore.google.com/detail/" + id, token);
         bool invoked = false;
@@ -228,7 +258,10 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
             invoked = await Task.Run(() =>
             {
                 if (!On("chromewebstore.google.com") || !Address().Contains("/" + id, StringComparison.Ordinal)) return false;
-                var add = DocumentButton("^(Brave에 추가|Chrome에 추가|Add to Brave|Add to Chrome)$");
+                DismissPasswordSavePrompt();
+                // Chromium may mark the real enabled Add button offscreen. Focus/scroll
+                // this exact control only after verifying the official extension item.
+                var add = DocumentButton("^(Brave에 추가|Chrome에 추가|Add to Brave|Add to Chrome)$", includeOffscreen: true);
                 if (add == null) return false;
                 // A background UIA Invoke can return without Chrome accepting a store install
                 // gesture. Focus the observed button and send a native button activation once.
@@ -411,7 +444,11 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
                         .SelectMany(type => Elements(root, type)).Where(InDocument)
                         .Where(e => e.Current.IsEnabled)
                         .Select(e => new BrowserControl(e.Current.Name, e.Current.AutomationId, e.Current.ClassName)).ToArray();
-                    if (BrowserDetection.HasLoginEvidence(google, address, controls)) return true;
+                    if (BrowserDetection.HasLoginEvidence(google, address, controls))
+                    {
+                        if (allowFocus) DismissPasswordSavePrompt();
+                        return true;
+                    }
                     if (!google && allowFocus)
                     {
                         // CHZZK's profile button has an empty accessible name until focus/hover
@@ -441,6 +478,31 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
         }
         return false;
     }
+
+    public Task<string> ExtensionDiagnosticAsync(CancellationToken token) => Task.Run(() =>
+    {
+        token.ThrowIfCancellationRequested();
+        string address = Address(false);
+        bool official = IsTrustedAddress(address, "chromewebstore.google.com");
+        var output = new List<string> { $"Official store={official}; requestedDecibel={official && address.Contains("/" + SetupCatalog.DecibelId, StringComparison.Ordinal)}" };
+        if (!official) return string.Join(Environment.NewLine, output);
+        var root = Root();
+        output.Add($"Native password save prompt={BrowserDetection.HasPasswordSavePrompt(NativePromptControls(root))}");
+        foreach (var type in new[] { ControlType.Button, ControlType.Hyperlink })
+        {
+            var elements = Elements(root, type).ToArray();
+            output.Add($"{type.ProgrammaticName}: visible={elements.Length}; inDocument={elements.Count(InDocument)}");
+            foreach (var element in elements.Where(e => Regex.IsMatch(e.Current.Name, "Brave|Chrome|추가|Add to", RegexOptions.IgnoreCase)))
+                output.Add($"Store candidate: name={element.Current.Name}; enabled={element.Current.IsEnabled}; document={InDocument(element)}");
+        }
+        output.Add($"Selected Add button={DocumentButton("^(Brave에 추가|Chrome에 추가|Add to Brave|Add to Chrome)$", includeOffscreen: true) != null}");
+        foreach (AutomationElement element in root.FindAll(TreeScope.Descendants, Condition.TrueCondition))
+            if (Regex.IsMatch(element.Current.Name, "Brave에 추가|Chrome에 추가|Add to Brave|Add to Chrome", RegexOptions.IgnoreCase))
+                output.Add($"Add candidate: type={element.Current.ControlType.ProgrammaticName}; name={element.Current.Name}; enabled={element.Current.IsEnabled}; offscreen={element.Current.IsOffscreen}; focusable={element.Current.IsKeyboardFocusable}; document={InDocument(element)}");
+        foreach (var element in Elements(root, ControlType.Button).Where(e => !InDocument(e) && Regex.IsMatch(e.Current.Name, "저장|취소|나중에|안함|안 함|Never|Save|Cancel", RegexOptions.IgnoreCase)))
+            output.Add($"Native prompt candidate: name={element.Current.Name}; enabled={element.Current.IsEnabled}");
+        return string.Join(Environment.NewLine, output);
+    }, token);
 
     public Task<string> LoginDiagnosticAsync(CancellationToken token) => Task.Run(() =>
     {

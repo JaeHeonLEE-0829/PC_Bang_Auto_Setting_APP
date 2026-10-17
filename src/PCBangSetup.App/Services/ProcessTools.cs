@@ -1,5 +1,8 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.ComponentModel;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
 using PCBangSetup.Core;
 
 namespace PCBangSetup.App.Services;
@@ -8,6 +11,23 @@ public static class ProcessTools
 {
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr CommandLineToArgvW(string commandLine, out int count);
     [DllImport("kernel32.dll")] private static extern IntPtr LocalFree(IntPtr memory);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern SafeProcessHandle OpenProcess(uint access, [MarshalAs(UnmanagedType.Bool)] bool inherit, int processId);
+    [DllImport("kernel32.dll", EntryPoint = "QueryFullProcessImageNameW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryFullProcessImageName(SafeProcessHandle process, uint flags, StringBuilder name, ref int length);
+
+    public static string ExecutablePath(Process process)
+    {
+        // MainModule may be null or report a loader DLL before a newly launched
+        // process initializes. Ask Windows for the executable image directly.
+        using var handle = OpenProcess(0x1000, false, process.Id); // PROCESS_QUERY_LIMITED_INFORMATION
+        if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+        var path = new StringBuilder(32768);
+        int length = path.Capacity;
+        if (!QueryFullProcessImageName(handle, 0, path, ref length)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        return path.ToString();
+    }
 
     public static List<TrackedProcess> FindSessionProcesses(string profile, string portableAnyDesk)
     {
@@ -76,7 +96,7 @@ public static class ProcessTools
         try
         {
             foreach (var process in processes)
-                try { if (process.MainWindowHandle != IntPtr.Zero && process.MainModule?.FileName is { } path) return path; }
+                try { if (process.MainWindowHandle != IntPtr.Zero) return ExecutablePath(process); }
                 catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException) { }
             return null;
         }
@@ -90,7 +110,7 @@ public static class ProcessTools
         return Process.Start(info) ?? throw new SetupException("프로그램을 시작하지 못했습니다. 매장 실행 정책을 확인해 주세요.");
     }
 
-    public static TrackedProcess Track(Process process) => new(process.Id, process.StartTime.ToUniversalTime().Ticks, process.MainModule!.FileName!);
+    public static TrackedProcess Track(Process process) => new(process.Id, process.StartTime.ToUniversalTime().Ticks, ExecutablePath(process));
 
     public static Process? Match(TrackedProcess tracked)
     {
@@ -98,7 +118,7 @@ public static class ProcessTools
         {
             var process = Process.GetProcessById(tracked.Id);
             if (process.HasExited || process.StartTime.ToUniversalTime().Ticks != tracked.StartedUtcTicks ||
-                !string.Equals(process.MainModule?.FileName, tracked.Executable, StringComparison.OrdinalIgnoreCase)) { process.Dispose(); return null; }
+                !string.Equals(ExecutablePath(process), tracked.Executable, StringComparison.OrdinalIgnoreCase)) { process.Dispose(); return null; }
             return process;
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) { return null; }

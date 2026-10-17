@@ -7,6 +7,12 @@ using System.Text.Json.Nodes;
 using PCBangSetup.App.Services;
 using PCBangSetup.Core;
 
+if (args.Length == 1 && args[0] == "--process-tracking-child")
+{
+    await Task.Delay(1000);
+    return 0;
+}
+
 if (args.Length == 2 && args[0] == "--check-extension-profile")
 {
     foreach (var (name, id) in new[] { ("Decibel Limiter", SetupCatalog.DecibelId), ("Auto CHZZK", SetupCatalog.ChzzkId) })
@@ -16,7 +22,7 @@ if (args.Length == 2 && args[0] == "--check-extension-profile")
 
 if (args.Length == 1 && args[0] == "--verify-installed-signatures")
 {
-    foreach (var (name, path, brave) in new[] { ("Brave", ProcessTools.FindBrave(), true), ("AnyDesk", ProcessTools.FindAnyDesk(), false) })
+    foreach (var (name, path, brave) in new[] { ("Brave", ProcessTools.FindBrave(), true), ("AnyDesk", ProcessTools.FindAnyDesk() ?? ProcessTools.FindRunningAnyDesk(), false) })
     {
         if (path == null) { Console.WriteLine(name + ": not installed"); continue; }
         try { WindowsSecurity.VerifyPublisher(path, brave); Console.WriteLine(name + ": official publisher signature verified"); }
@@ -26,14 +32,17 @@ if (args.Length == 1 && args[0] == "--verify-installed-signatures")
 }
 
 var tests = new List<(string Name, Func<Task> Run)>();
-if (args.Length == 2 && args[0] == "--diagnose-session-browser")
+if (args.Length == 2 && args[0] is "--diagnose-session-browser" or "--diagnose-session-store")
 {
     var localRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PCBangSetup");
     var localStore = new JournalStore(Path.Combine(localRoot, "Sessions"), WindowsSecurity.JournalKey(localRoot));
     var localJournal = localStore.Load(args[1]);
     if (localJournal.Cleaned) throw new InvalidOperationException("The selected session is already cleaned.");
     using var diagnosticStop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-    Console.WriteLine(await new BrowserAutomation(localJournal, localStore).LoginDiagnosticAsync(diagnosticStop.Token));
+    var automation = new BrowserAutomation(localJournal, localStore);
+    Console.WriteLine(args[0] == "--diagnose-session-store"
+        ? await automation.ExtensionDiagnosticAsync(diagnosticStop.Token)
+        : await automation.LoginDiagnosticAsync(diagnosticStop.Token));
     return 0;
 }
 void Test(string name, Action run) => tests.Add((name, () => { run(); return Task.CompletedTask; }));
@@ -53,6 +62,39 @@ var data = new VaultData { Name = "테스트 세팅", Naver = new Credentials("n
 var vault = new VaultService();
 var encrypted = vault.Encrypt(data, password);
 
+Test("Only a complete native password save prompt is eligible for dismissal", () =>
+{
+    Check(BrowserDetection.HasPasswordSavePrompt([new("비밀번호를 저장하시겠습니까?"), new("저장", Button: true), new("사용 안함", Button: true)]));
+    Check(BrowserDetection.HasPasswordSavePrompt([new("Save password?"), new("Save", Button: true), new("Never", Button: true)]));
+    Check(BrowserDetection.HasPasswordSavePrompt([new("Update password?"), new("Update", Button: true), new("Cancel", Button: true)]));
+});
+Test("Web content and extension permission dialogs never trigger password prompt dismissal", () =>
+{
+    Check(!BrowserDetection.HasPasswordSavePrompt([new("비밀번호 저장", InDocument: true), new("저장", Button: true, InDocument: true), new("취소", Button: true, InDocument: true)]));
+    Check(!BrowserDetection.HasPasswordSavePrompt([new("확장 프로그램을 추가하시겠습니까?"), new("확장 프로그램 추가", Button: true), new("취소", Button: true)]));
+    Check(!BrowserDetection.HasPasswordSavePrompt([new("비밀번호 저장", Button: true), new("저장", Button: true), new("취소", Button: true)]));
+});
+Test("Hidden, disabled and incomplete native prompts are left alone", () =>
+{
+    Check(!BrowserDetection.HasPasswordSavePrompt([new("비밀번호 저장", Visible: false), new("저장", Button: true), new("취소", Button: true)]));
+    Check(!BrowserDetection.HasPasswordSavePrompt([new("비밀번호 저장"), new("저장", Button: true), new("취소", Button: true, Enabled: false)]));
+    Check(!BrowserDetection.HasPasswordSavePrompt([new("비밀번호 저장"), new("취소", Button: true)]));
+});
+AsyncTest("A newly started process retains its executable identity", async () =>
+{
+    var executable = Environment.ProcessPath!;
+    var info = new System.Diagnostics.ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true };
+    info.ArgumentList.Add("--process-tracking-child");
+    using var child = System.Diagnostics.Process.Start(info)!;
+    try
+    {
+        var tracked = ProcessTools.Track(child);
+        Check(tracked.Executable.Equals(executable, StringComparison.OrdinalIgnoreCase), "Started process image was not the executable");
+        using var matched = ProcessTools.Match(tracked);
+        Check(matched?.Id == child.Id);
+    }
+    finally { await child.WaitForExitAsync(); }
+});
 Test("Elided browser schemes are not inferred from continuation query URLs", () =>
 {
     const string displayed = "accounts.google.com/v3/signin/identifier?continue=https://www.youtube.com/";
