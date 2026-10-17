@@ -15,6 +15,9 @@ public sealed record VaultData
     public Credentials Naver { get; init; } = new();
     public Credentials Google { get; init; } = new();
     public string AnyDeskAddress { get; init; } = AnyDeskTarget.DefaultAddress;
+    public string AnyDeskPassword { get; init; } = "";
+    public bool AnyDeskRememberLogin { get; init; }
+    public string AnyDeskSettingsRevision { get; init; } = "";
     public override string ToString() => "[잠금 해제된 보관함]";
 }
 
@@ -45,11 +48,18 @@ public sealed class SessionJournal
     public Dictionary<string, string> StepMessages { get; set; } = [];
     public Dictionary<string, int> LoginPhases { get; set; } = [];
     public bool AnyDeskConnectionRequested { get; set; }
+    public bool AnyDeskRememberLoginApplied { get; set; }
+    public string AnyDeskSettingsRevision { get; set; } = "";
 }
 
 public static class AnyDeskTarget
 {
     public const string DefaultAddress = "1179436160";
+    public static void ValidatePassword(string password)
+    {
+        if (password is null || password.Length > 4096 || password.Any(char.IsControl))
+            throw new InvalidDataException("AnyDesk 접속 비밀번호는 줄바꿈 없이 4,096자 이내로 입력해 주세요.");
+    }
     public static string Normalize(string address)
     {
         if (address is null || address.Any(char.IsControl)) throw new InvalidDataException("AnyDesk 주소에는 숫자와 공백만 입력해 주세요.");

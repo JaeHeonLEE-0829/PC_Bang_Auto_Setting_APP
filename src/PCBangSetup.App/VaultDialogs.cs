@@ -32,18 +32,22 @@ public sealed class VaultEditor : Window
     private readonly TextBox naver = new(), google = new();
     private readonly TextBox anyDeskAddress = new() { Text = AnyDeskTarget.DefaultAddress };
     private readonly PasswordBox naverPassword = new(), googlePassword = new(), master = new(), confirm = new();
+    private readonly PasswordBox anyDeskPassword = new();
+    private readonly CheckBox anyDeskRemember = new() { Content = "AnyDesk의 ‘다음부터 자동 로그인’도 체크" };
     public byte[]? Encrypted { get; private set; }
     public VaultData? Data { get; private set; }
 
     public VaultEditor(Window owner, VaultData? existing = null)
     {
         Style = (Style)Application.Current.FindResource(typeof(Window));
-        Owner = owner; Title = existing == null ? "새 암호화 보관함" : "비밀번호·주소 수정"; Width = 550; Height = 745; MinHeight = 600;
+        Owner = owner; Title = existing == null ? "새 암호화 보관함" : "비밀번호·주소 수정"; Width = 550; Height = 840; MinHeight = 600;
         if (existing != null)
         {
             name.Text = existing.Name; naver.Text = existing.Naver.UserName; google.Text = existing.Google.UserName;
             naverPassword.Password = existing.Naver.Password; googlePassword.Password = existing.Google.Password;
             anyDeskAddress.Text = existing.AnyDeskAddress;
+            anyDeskPassword.Password = existing.AnyDeskPassword;
+            anyDeskRemember.IsChecked = existing.AnyDeskRememberLogin;
             naver.IsReadOnly = google.IsReadOnly = true;
         }
         WindowStartupLocation = WindowStartupLocation.CenterOwner; ResizeMode = ResizeMode.CanResize;
@@ -57,6 +61,10 @@ public sealed class VaultEditor : Window
         Add(panel, "네이버 아이디", naver); Add(panel, "네이버 비밀번호", naverPassword);
         Add(panel, "Google 이메일", google); Add(panel, "Google 비밀번호", googlePassword);
         Add(panel, "집 PC AnyDesk 주소 · 비워두면 자동 연결 안 함", anyDeskAddress);
+        Add(panel, "집 PC AnyDesk 접속 비밀번호 · 선택", anyDeskPassword);
+        panel.Children.Add(new TextBlock { Text = "입력하면 연결할 때 자동 사용합니다. 비워두면 AnyDesk에서 직접 입력합니다.", TextWrapping = TextWrapping.Wrap, FontSize = 11 });
+        panel.Children.Add(anyDeskRemember);
+        panel.Children.Add(new TextBlock { Text = "자동 로그인은 이 PC의 AnyDesk에 로그인 토큰을 기억합니다. 원격 PC에서 이 기능을 허용해야 합니다.", TextWrapping = TextWrapping.Wrap, FontSize = 11 });
         Add(panel, "보관함 암호 · 10자 이상", master); Add(panel, "보관함 암호 다시 입력", confirm);
         var error = new TextBlock { Foreground = System.Windows.Media.Brushes.Firebrick, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 12, 0, 0) }; panel.Children.Add(error);
         var save = new Button { Content = existing == null ? "암호화하고 저장 위치 선택" : "암호화하고 변경 저장", Style = (Style)FindResource("PrimaryButton"), Margin = new Thickness(0, 14, 0, 0) };
@@ -66,7 +74,12 @@ public sealed class VaultEditor : Window
             save.IsEnabled = false;
             try
             {
-                var data = new VaultData { Name = name.Text.Trim(), Naver = new Credentials(naver.Text.Trim(), naverPassword.Password), Google = new Credentials(google.Text.Trim(), googlePassword.Password), AnyDeskAddress = AnyDeskTarget.Normalize(anyDeskAddress.Text) };
+                string address = AnyDeskTarget.Normalize(anyDeskAddress.Text);
+                string remotePassword = anyDeskPassword.Password;
+                bool remember = anyDeskRemember.IsChecked == true;
+                string revision = existing != null && address == AnyDeskTarget.Normalize(existing.AnyDeskAddress) && remotePassword == existing.AnyDeskPassword && remember == existing.AnyDeskRememberLogin
+                    ? existing.AnyDeskSettingsRevision : Guid.NewGuid().ToString("N");
+                var data = new VaultData { Name = name.Text.Trim(), Naver = new Credentials(naver.Text.Trim(), naverPassword.Password), Google = new Credentials(google.Text.Trim(), googlePassword.Password), AnyDeskAddress = address, AnyDeskPassword = remotePassword, AnyDeskRememberLogin = remember, AnyDeskSettingsRevision = revision };
                 string password = master.Password;
                 Encrypted = await Task.Run(() => new VaultService().Encrypt(data, password));
                 Data = data; DialogResult = true;
@@ -77,7 +90,7 @@ public sealed class VaultEditor : Window
             finally { save.IsEnabled = true; }
         };
         panel.Children.Add(save); Content = new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-        Closed += (_, _) => { naverPassword.Clear(); googlePassword.Clear(); master.Clear(); confirm.Clear(); };
+        Closed += (_, _) => { naverPassword.Clear(); googlePassword.Clear(); anyDeskPassword.Clear(); master.Clear(); confirm.Clear(); };
     }
 
     private static void Add(Panel panel, string label, Control control)

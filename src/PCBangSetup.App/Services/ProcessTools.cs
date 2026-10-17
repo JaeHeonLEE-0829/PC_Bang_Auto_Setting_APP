@@ -110,6 +110,32 @@ public static class ProcessTools
         return Process.Start(info) ?? throw new SetupException("프로그램을 시작하지 못했습니다. 매장 실행 정책을 확인해 주세요.");
     }
 
+    public static async Task StartWithInputAsync(string exe, string[] args, string? input, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var info = new ProcessStartInfo(exe)
+        {
+            UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(exe)!,
+            RedirectStandardInput = input != null, CreateNoWindow = true
+        };
+        if (input != null) info.StandardInputEncoding = new UTF8Encoding(false);
+        foreach (var arg in args) info.ArgumentList.Add(arg);
+        using var process = Process.Start(info) ?? throw new SetupException("AnyDesk 연결 요청을 실행하지 못했습니다.");
+        if (input == null) return;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            await process.StandardInput.WriteLineAsync(input.AsMemory(), budget.Token);
+            await process.StandardInput.FlushAsync(budget.Token);
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        { throw new UserActionRequiredException("AnyDesk 비밀번호 전달 시간을 초과했습니다. 기존 연결은 유지했습니다. AnyDesk 화면을 확인한 뒤 다시 시도해 주세요."); }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException)
+        { throw new UserActionRequiredException("AnyDesk에 접속 비밀번호를 전달하지 못했습니다. 기존 연결은 유지했습니다. AnyDesk 화면에서 직접 입력하거나 다시 시도해 주세요."); }
+        finally { process.StandardInput.BaseStream.Dispose(); }
+    }
+
     public static TrackedProcess Track(Process process) => new(process.Id, process.StartTime.ToUniversalTime().Ticks, ExecutablePath(process));
 
     public static Process? Match(TrackedProcess tracked)

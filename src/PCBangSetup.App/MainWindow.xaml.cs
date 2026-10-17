@@ -167,7 +167,7 @@ public partial class MainWindow : Window
             await VaultService.WriteAtomicAsync(sourceVault, editor.Encrypted);
             coordinator.UpdateVault(previous, editor.Data);
             SetVault(editor.Data, editor.Encrypted, sourceVault);
-            AppendLog("비밀번호·주소를 수정했습니다. 이전 암호화 보관함은 .bak 파일로 보존했습니다. 변경·실패 항목 재시도를 눌러 주세요.");
+            AppendLog("비밀번호·주소를 수정했습니다. 이전 암호화 보관함은 .bak 파일로 보존했습니다. 미완료 항목 재시도를 눌러 주세요.");
         }
         catch (Exception ex) { MessageBox.Show(this, SetupCoordinator.SafeMessage(ex), "보관함 수정"); }
         finally { SetBusy(false); }

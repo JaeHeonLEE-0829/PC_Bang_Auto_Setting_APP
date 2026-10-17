@@ -78,6 +78,9 @@ public sealed class VaultService
     {
         if (data.Name is null || data.Name.Length > 100 || data.Naver is null || data.Google is null) throw new InvalidDataException();
         _ = AnyDeskTarget.Normalize(data.AnyDeskAddress);
+        AnyDeskTarget.ValidatePassword(data.AnyDeskPassword);
+        if (data.AnyDeskSettingsRevision is null || (data.AnyDeskSettingsRevision.Length != 0 && !Guid.TryParseExact(data.AnyDeskSettingsRevision, "N", out _)))
+            throw new InvalidDataException("AnyDesk 설정 변경 기록이 올바르지 않습니다.");
         foreach (var c in new[] { data.Naver, data.Google })
             if (c.UserName is null || c.Password is null || c.UserName.Length > 320 || c.Password.Length > 4096 ||
                 c.UserName.Any(char.IsControl) || c.Password.Any(char.IsControl) ||

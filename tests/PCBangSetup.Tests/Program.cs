@@ -7,6 +7,22 @@ using System.Text.Json.Nodes;
 using PCBangSetup.App.Services;
 using PCBangSetup.Core;
 
+if (args.Length == 2 && args[0] == "--stdin-probe")
+{
+    Console.InputEncoding = new UTF8Encoding(false);
+    string value = await Console.In.ReadLineAsync() ?? "";
+    string rest = await Console.In.ReadToEndAsync();
+    await File.WriteAllTextAsync(args[1], Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))) + "\n" + (rest.Length == 0));
+    return 0;
+}
+
+if (args.Length == 1 && args[0] == "--diagnose-anydesk-controls")
+{
+    using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    Console.WriteLine(await AnyDeskAutomation.DiagnoseAsync(stop.Token));
+    return 0;
+}
+
 if (args.Length == 1 && args[0] == "--process-tracking-child")
 {
     await Task.Delay(1000);
@@ -58,10 +74,103 @@ Directory.CreateDirectory(testRoot);
 string Area() { var path = PathSafety.Child(testRoot, Guid.NewGuid().ToString("N")); Directory.CreateDirectory(path); return path; }
 JournalStore Store(string area) => new(Path.Combine(area, "Sessions"), RandomNumberGenerator.GetBytes(32));
 const string password = "테스트용-보관함-암호-1234";
-var data = new VaultData { Name = "테스트 세팅", Naver = new Credentials("naver-test", "Naver-secret-123"), Google = new Credentials("test@example.test", "Google-secret-456") };
+var data = new VaultData { Name = "테스트 세팅", Naver = new Credentials("naver-test", "Naver-secret-123"), Google = new Credentials("test@example.test", "Google-secret-456"), AnyDeskPassword = "AnyDesk-synthetic-test-secret", AnyDeskRememberLogin = true };
 var vault = new VaultService();
 var encrypted = vault.Encrypt(data, password);
 
+Test("Legacy vaults default to manual AnyDesk authentication without remembered tokens", () =>
+{
+    var legacy = System.Text.Json.JsonSerializer.Deserialize<VaultData>("{\"Name\":\"legacy\",\"Naver\":{},\"Google\":{}}")!;
+    Check(legacy.AnyDeskPassword == "" && !legacy.AnyDeskRememberLogin);
+    var saved = vault.Decrypt(encrypted, password);
+    Check(saved.AnyDeskPassword == data.AnyDeskPassword && saved.AnyDeskRememberLogin);
+    Check(!Encoding.UTF8.GetString(encrypted).Contains(data.AnyDeskPassword) && !data.ToString().Contains(data.AnyDeskPassword));
+});
+Test("AnyDesk connection passwords reject line injection, nulls and excessive length", () =>
+{
+    foreach (var value in new[] { "a\nb", "a\rb", "a\0b", new string('x', 4097), null! })
+        Throws<InvalidDataException>(() => vault.Encrypt(data with { AnyDeskPassword = value }, password));
+    AnyDeskTarget.ValidatePassword("");
+    AnyDeskTarget.ValidatePassword("비번 & | ^ ' \" 空格");
+});
+AsyncTest("AnyDesk passwords use stdin while arguments and journals contain no secret", async () =>
+{
+    var store = Store(Area()); var journal = new SessionJournal(); store.Save(journal); int count = 0;
+    async Task Launch(string[] arguments, string? input, CancellationToken _)
+    {
+        Check(store.Load(journal.Id).AnyDeskConnectionRequested);
+        Check(arguments.SequenceEqual(new[] { AnyDeskTarget.DefaultAddress, "--with-password" }));
+        Check(input == data.AnyDeskPassword && arguments.All(a => !a.Contains(data.AnyDeskPassword)));
+        count++; await Task.Yield();
+    }
+    Check(await AnyDeskSessionRequest.LaunchOnceAsync(journal, AnyDeskTarget.DefaultAddress, data.AnyDeskPassword, Launch, () => store.Save(journal), CancellationToken.None));
+    Check(!await AnyDeskSessionRequest.LaunchOnceAsync(journal, AnyDeskTarget.DefaultAddress, data.AnyDeskPassword, Launch, () => store.Save(journal), CancellationToken.None));
+    Check(count == 1 && !System.Text.Json.JsonSerializer.Serialize(journal).Contains(data.AnyDeskPassword));
+});
+AsyncTest("Empty AnyDesk passwords retain address-only requests and failed sends remain retryable", async () =>
+{
+    var journal = new SessionJournal();
+    Check(await AnyDeskSessionRequest.LaunchOnceAsync(journal, AnyDeskTarget.DefaultAddress, "", (arguments, input, _) =>
+    { Check(arguments.SequenceEqual(new[] { AnyDeskTarget.DefaultAddress }) && input == null); return Task.CompletedTask; }, () => { }, CancellationToken.None));
+    journal.AnyDeskConnectionRequested = false;
+    bool failed = false;
+    try { await AnyDeskSessionRequest.LaunchOnceAsync(journal, AnyDeskTarget.DefaultAddress, data.AnyDeskPassword, (_, _, _) => throw new IOException(), () => { }, CancellationToken.None); }
+    catch (IOException) { failed = true; }
+    Check(failed && !journal.AnyDeskConnectionRequested);
+    using var stop = new CancellationTokenSource(); stop.Cancel();
+    try { await AnyDeskSessionRequest.LaunchOnceAsync(journal, AnyDeskTarget.DefaultAddress, data.AnyDeskPassword, (_, _, _) => throw new Exception("Must not launch"), () => { }, stop.Token); }
+    catch (OperationCanceledException) { Check(!journal.AnyDeskConnectionRequested); return; }
+    throw new Exception("Cancellation was ignored");
+});
+AsyncTest("The stdin process transport preserves Unicode and shell metacharacters without a shell", async () =>
+{
+    const string input = "연결 비번 & | ^ ' \" 空格";
+    string marker = Path.Combine(Area(), "stdin-digest.txt");
+    await ProcessTools.StartWithInputAsync(Environment.ProcessPath!, ["--stdin-probe", marker], input, CancellationToken.None);
+    var elapsed = System.Diagnostics.Stopwatch.StartNew();
+    while (!File.Exists(marker) && elapsed.Elapsed < TimeSpan.FromSeconds(10)) await Task.Delay(50);
+    Check(File.Exists(marker));
+    var lines = await File.ReadAllLinesAsync(marker);
+    Check(lines.Length == 2 && lines[0] == Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(input))));
+    Check(lines[1] == "True");
+});
+Test("Remember-login matching accepts only the requested checkbox and exact remote address", () =>
+{
+    Check(AnyDeskAutomation.IsRememberLoginLabel("지금부터 자동으로 로그인"));
+    Check(AnyDeskAutomation.IsRememberLoginLabel("Log in automatically from now on"));
+    Check(!AnyDeskAutomation.IsRememberLoginLabel("다른 컴퓨터가 로그인 정보를 저장하도록 허용"));
+    Check(!AnyDeskAutomation.IsRememberLoginLabel("비밀번호 저장"));
+    Check(AnyDeskAutomation.ContainsTarget("117 943 6160 - AnyDesk", AnyDeskTarget.DefaultAddress));
+    Check(!AnyDeskAutomation.ContainsTarget("01179436160 - AnyDesk", AnyDeskTarget.DefaultAddress));
+    Check(!AnyDeskAutomation.ContainsTarget("11794361601 - AnyDesk", AnyDeskTarget.DefaultAddress));
+    Check(!AnyDeskAutomation.ContainsTarget("AnyDesk", ""));
+});
+AsyncTest("Editing only the AnyDesk password or remember option resets only its request", async () =>
+{
+    var engine = new SetupCoordinator(Store(Area()), (_, _, _, _) => Task.CompletedTask);
+    await engine.RunAsync(data, false, CancellationToken.None);
+    engine.Journal!.AnyDeskConnectionRequested = true; engine.Journal.AnyDeskRememberLoginApplied = true;
+    engine.Journal.LoginPhases["google"] = 2;
+    var updated = data with { AnyDeskPassword = "corrected-synthetic-secret" };
+    engine.UpdateVault(data, updated);
+    Check(!engine.Journal.AnyDeskConnectionRequested && !engine.Journal.AnyDeskRememberLoginApplied);
+    Check(engine.Journal.Steps["anydesk"] == StepState.Pending && engine.Journal.Steps["google"] == StepState.Completed && engine.Journal.LoginPhases["google"] == 2);
+    engine.Journal.AnyDeskConnectionRequested = true; engine.Journal.AnyDeskRememberLoginApplied = true;
+    engine.UpdateVault(updated, updated with { AnyDeskRememberLogin = false });
+    Check(!engine.Journal.AnyDeskConnectionRequested && !engine.Journal.AnyDeskRememberLoginApplied);
+});
+AsyncTest("Vault revisions requeue changed AnyDesk settings even without an open editor", async () =>
+{
+    var calls = new List<string>();
+    var engine = new SetupCoordinator(Store(Area()), (id, _, _, _) => { calls.Add(id); return Task.CompletedTask; });
+    var original = data with { AnyDeskSettingsRevision = Guid.NewGuid().ToString("N") };
+    await engine.RunAsync(original, false, CancellationToken.None);
+    engine.Journal!.AnyDeskConnectionRequested = true; engine.Journal.AnyDeskRememberLoginApplied = true;
+    calls.Clear();
+    await engine.RunAsync(original with { AnyDeskPassword = "updated-synthetic-secret", AnyDeskSettingsRevision = Guid.NewGuid().ToString("N") }, true, CancellationToken.None);
+    Check(calls.SequenceEqual(new[] { "anydesk" }));
+    Check(!engine.Journal.AnyDeskConnectionRequested && !engine.Journal.AnyDeskRememberLoginApplied);
+});
 Test("Only a complete native password save prompt is eligible for dismissal", () =>
 {
     Check(BrowserDetection.HasPasswordSavePrompt([new("비밀번호를 저장하시겠습니까?"), new("저장", Button: true), new("사용 안함", Button: true)]));
