@@ -2,6 +2,12 @@
 
 개인용 Windows 앱입니다. Brave, 데시벨 리미터, 오토 치지직, 네이버/Google 로그인, AnyDesk를 준비하고 사용 후 앱이 만든 환경을 정리합니다.
 
+## 다운로드
+
+[최신 Windows 다운로드](https://github.com/JaeHeonLEE-0829/PC_Bang_Auto_Setting_APP/releases/latest)에서 ZIP 또는 `PCBangSetup.exe`를 받으세요. 저장소 오른쪽 **Releases**에서도 같은 파일을 받을 수 있습니다. ZIP에는 실행 파일·사용 안내·SHA-256 체크섬만 포함하며 별도 .NET 설치는 필요 없습니다. 비공개 저장소이므로 접근 권한이 있는 GitHub 계정으로 로그인해야 합니다.
+
+배포는 `build.ps1`의 빌드·자동 테스트·패키징을 모두 통과한 뒤 GitHub Actions에서 진행합니다. `releases/<앱 버전>.md`를 작성해 `main`에 반영하거나 **Actions → Publish Windows download → Run workflow**를 실행하면 해당 버전 릴리스를 생성합니다. 업로드 파일의 크기와 SHA-256을 확인한 뒤 공개하며 이미 배포된 버전은 덮어쓰지 않습니다. 실제 계정 검증 범위는 각 릴리스 설명을 확인하세요.
+
 ## 실행
 
 1. `artifacts/publish/PCBangSetup.exe`를 실행합니다. .NET 런타임을 따로 설치할 필요가 없습니다.

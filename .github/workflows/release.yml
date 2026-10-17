@@ -1,0 +1,37 @@
+name: Publish Windows download
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/release.yml'
+      - '.github/scripts/publish-release.ps1'
+      - 'releases/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-download-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out the release source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build, run automated tests and package
+        run: ./build.ps1
+      - name: Verify assets and publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./.github/scripts/publish-release.ps1
