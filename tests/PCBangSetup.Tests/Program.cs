@@ -251,6 +251,97 @@ Test("Login field matching accepts the Google identifier and rejects passwords a
     Check(!BrowserDetection.IsUserInput(true, "인증 코드 입력", "otp", false));
     Check(!BrowserDetection.IsUserInput(true, "Email", "identifierId", true));
 });
+Test("Login fields use associated labels and never confuse emailed OTPs with email inputs", () =>
+{
+    Check(BrowserDetection.IsUserInput(true, "", "", false, label: "이메일 또는 휴대전화"));
+    Check(BrowserDetection.IsUserInput(true, "", "", false, help: "Email or phone"));
+    Check(!BrowserDetection.IsUserInput(true, "이메일 인증 코드", "", false));
+    Check(!BrowserDetection.IsUserInput(true, "Email verification code", "", false));
+    Check(!BrowserDetection.IsUserInput(true, "Email", "otp", false));
+    Check(!BrowserDetection.IsUserInput(true, "", "", false));
+});
+AsyncTest("A missing Google email input never submits a password or claims a second-factor stage", async () =>
+{
+    int phase = -1, passwordCalls = 0;
+    try
+    {
+        await GoogleLoginFlow.RunAsync(phase, p => phase = p, _ => Task.FromResult(false), _ => Task.CompletedTask,
+            (_, _) => Task.FromResult(IdentifierResult.Missing), (_, _) => { passwordCalls++; return Task.FromResult(false); }, CancellationToken.None);
+        throw new Exception("Expected a login input wait");
+    }
+    catch (UserActionRequiredException ex) { Check(ex.LoginInputPending); }
+    Check(phase == -1 && passwordCalls == 0);
+});
+AsyncTest("Google waits for the password page and resumes without repeating the email submission", async () =>
+{
+    int phase = -1, emailCalls = 0, passwordCalls = 0, submissions = 0; bool ready = false, signedIn = false;
+    Task<IdentifierResult> Email(Action mark, CancellationToken _) { emailCalls++; mark(); return Task.FromResult(IdentifierResult.Submitted); }
+    Task<bool> Password(Action mark, CancellationToken _)
+    {
+        passwordCalls++;
+        if (!ready) return Task.FromResult(false);
+        mark(); submissions++; signedIn = true; return Task.FromResult(true);
+    }
+    try
+    {
+        await GoogleLoginFlow.RunAsync(phase, p => phase = p, _ => Task.FromResult(signedIn), _ => Task.CompletedTask, Email, Password, CancellationToken.None);
+        throw new Exception("Expected to wait for the password page");
+    }
+    catch (UserActionRequiredException ex) { Check(ex.LoginInputPending); }
+    Check(phase == 1 && emailCalls == 1 && submissions == 0);
+    ready = true;
+    await GoogleLoginFlow.RunAsync(phase, p => phase = p, _ => Task.FromResult(signedIn), _ => Task.CompletedTask, Email, Password, CancellationToken.None);
+    Check(phase == 2 && emailCalls == 1 && passwordCalls == 2 && submissions == 1);
+});
+AsyncTest("Google challenge waiting and recovered sessions never resubmit a password", async () =>
+{
+    int phase = -1, emailCalls = 0, passwordCalls = 0; bool signedIn = false;
+    Task<IdentifierResult> Email(Action mark, CancellationToken _) { emailCalls++; mark(); return Task.FromResult(IdentifierResult.Submitted); }
+    Task<bool> Password(Action mark, CancellationToken _) { passwordCalls++; mark(); return Task.FromResult(true); }
+    for (int attempt = 0; attempt < 2; attempt++)
+    {
+        try
+        {
+            await GoogleLoginFlow.RunAsync(phase, p => phase = p, _ => Task.FromResult(signedIn), _ => Task.CompletedTask, Email, Password, CancellationToken.None);
+            throw new Exception("Expected a submitted-login wait");
+        }
+        catch (UserActionRequiredException ex) { Check(!ex.LoginInputPending); }
+    }
+    Check(phase == 2 && emailCalls == 1 && passwordCalls == 1);
+    signedIn = true;
+    await GoogleLoginFlow.RunAsync(phase, p => phase = p, _ => Task.FromResult(signedIn), _ => Task.CompletedTask, Email, Password, CancellationToken.None);
+    Check(passwordCalls == 1);
+});
+AsyncTest("A Google submit interrupted after its checkpoint remains protected on retry", async () =>
+{
+    int phase = 1, attempts = 0;
+    Task<bool> Password(Action mark, CancellationToken _) { attempts++; mark(); throw new InvalidOperationException("Unknown submit outcome"); }
+    try
+    {
+        await GoogleLoginFlow.RunAsync(phase, p => phase = p, _ => Task.FromResult(false), _ => Task.CompletedTask,
+            (_, _) => throw new Exception("Email must not repeat"), Password, CancellationToken.None);
+        throw new Exception("Expected an interrupted submit");
+    }
+    catch (InvalidOperationException) { }
+    Check(phase == 2);
+    try
+    {
+        await GoogleLoginFlow.RunAsync(phase, p => phase = p, _ => Task.FromResult(false), _ => Task.CompletedTask,
+            (_, _) => throw new Exception("Email must not repeat"), Password, CancellationToken.None);
+        throw new Exception("Expected a login wait");
+    }
+    catch (UserActionRequiredException ex) { Check(!ex.LoginInputPending); }
+    Check(attempts == 1);
+});
+AsyncTest("An already-open Google password page and an existing login skip email submission", async () =>
+{
+    int phase = -1, passwordCalls = 0; bool signedIn = false;
+    await GoogleLoginFlow.RunAsync(phase, p => phase = p, _ => Task.FromResult(signedIn), _ => Task.CompletedTask,
+        (_, _) => Task.FromResult(IdentifierResult.PasswordPage), (mark, _) => { passwordCalls++; mark(); signedIn = true; return Task.FromResult(true); }, CancellationToken.None);
+    Check(phase == 2 && passwordCalls == 1);
+    await GoogleLoginFlow.RunAsync(0, _ => throw new Exception("No checkpoint for existing login"), _ => Task.FromResult(true),
+        _ => throw new Exception("No navigation for existing login"), (_, _) => throw new Exception("No email input"), (_, _) => throw new Exception("No password input"), CancellationToken.None);
+});
 Test("CHZZK's otherwise unlabeled toolbar profile is distinguished from channel profiles", () =>
 {
     Check(BrowserDetection.HasLoginEvidence(false, "https://chzzk.naver.com/", [new BrowserControl("", "", "_container_xyz_1 _profile_button_mzph5_36")]));

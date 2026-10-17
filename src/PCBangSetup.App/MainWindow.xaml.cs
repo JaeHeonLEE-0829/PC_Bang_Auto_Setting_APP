@@ -288,11 +288,13 @@ public partial class MainWindow : Window
         if (closeAllowed) return;
         if (!busy && !PendingSessions().Any()) { ClearVault(); return; }
         e.Cancel = true;
-        var choice = MessageBox.Show(this, "이 PC의 임시 환경을 정리한 뒤 종료할까요?\n\n예: 정리 후 종료\n아니요: 기록을 남기고 종료 (다음 실행에서 정리)\n취소: 계속 사용", "사용 종료", MessageBoxButton.YesNoCancel);
-        if (choice == MessageBoxResult.Cancel) return;
+        var dialog = new ExitDialog(this);
+        if (dialog.ShowDialog() != true) return;
+        var choice = dialog.Choice;
         cancellation?.Cancel();
         if (operation != null) { try { await operation; } catch { /* Operation already reports its own error. */ } }
-        if (choice == MessageBoxResult.Yes && !await CleanupAll()) return;
+        SetBusy(false);
+        if (choice == ExitChoice.Cleanup && !await CleanupAll()) return;
         ClearVault(); closeAllowed = true;
         // Closing can still be on the stack when an already-completed operation is awaited.
         // Queue the final close after this cancelled Closing event has returned.

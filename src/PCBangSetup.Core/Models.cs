@@ -20,7 +20,10 @@ public sealed record VaultData
 
 public enum StepState { Pending, Running, WaitingForUser, Completed, Skipped, Failed, Cancelled, UserConfirmed }
 public sealed record StepUpdate(string Id, StepState State, string Message);
-public sealed class UserActionRequiredException(string message) : Exception(message);
+public sealed class UserActionRequiredException(string message, bool loginInputPending = false) : Exception(message)
+{
+    public bool LoginInputPending { get; } = loginInputPending;
+}
 public sealed class SetupException(string message) : Exception(message);
 
 public sealed record TrackedProcess(int Id, long StartedUtcTicks, string Executable);

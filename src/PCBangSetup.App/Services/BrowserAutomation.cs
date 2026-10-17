@@ -71,7 +71,7 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
     private static bool InDocument(AutomationElement element)
     {
         var current = element;
-        for (int i = 0; i < 30 && current != null; i++, current = TreeWalker.ControlViewWalker.GetParent(current))
+        for (int i = 0; i < 64 && current != null; i++, current = TreeWalker.RawViewWalker.GetParent(current))
             if (current.Current.ControlType == ControlType.Document) return true;
         return false;
     }
@@ -93,18 +93,13 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
     private string Address(bool reveal = true)
     {
         var address = AddressBar();
-        if (!address.TryGetCurrentPattern(ValuePattern.Pattern, out var value)) return "";
-        var pattern = (ValuePattern)value;
-        var text = pattern.Current.Value;
+        var text = ReadValue(address);
         if (text.Contains("://", StringComparison.Ordinal)) return text;
         foreach (var document in Elements(Root(), ControlType.Document))
         {
             // Chromium exposes a document's full URL through its value when the provider supports it.
-            if (document.TryGetCurrentPattern(ValuePattern.Pattern, out var documentValue))
-            {
-                var full = ((ValuePattern)documentValue).Current.Value;
-                if (BrowserDetection.DocumentAddressMatches(text, full)) return full;
-            }
+            var full = ReadValue(document);
+            if (BrowserDetection.DocumentAddressMatches(text, full)) return full;
         }
         if (!reveal) return ""; // Background 2FA checks must never steal focus or touch input fields.
         // Focusing alone can leave Chromium's displayed (scheme-elided) value unchanged.
@@ -118,8 +113,7 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
             {
                 Thread.Sleep(50);
                 var currentAddress = AddressBar();
-                if (currentAddress.TryGetCurrentPattern(ValuePattern.Pattern, out var currentValue))
-                    text = ((ValuePattern)currentValue).Current.Value;
+                text = ReadValue(currentAddress);
                 if (text.Contains("://", StringComparison.Ordinal)) break;
             }
         }
@@ -129,6 +123,13 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
                 try { previous.SetFocus(); } catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException) { }
         }
         return text;
+    }
+
+    private static string ReadValue(AutomationElement element)
+    {
+        // Some Chromium providers expose Value.Value without advertising ValuePattern.
+        if (element.GetCurrentPropertyValue(ValuePattern.ValueProperty, true) is string value && value.Length > 0) return value;
+        return element.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern) ? ((ValuePattern)pattern).Current.Value : "";
     }
 
     private bool On(params string[] hosts) => IsTrustedAddress(Address(), hosts);
@@ -254,83 +255,128 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
 
     public async Task LoginAsync(bool google, Credentials credentials, Action checkpoint, CancellationToken token)
     {
-        string key = google ? "google" : "naver";
+        if (google) { await LoginGoogleAsync(credentials, checkpoint, token); return; }
+        const string key = "naver";
         int phase = journal.LoginPhases.GetValueOrDefault(key);
-        // Recognize an existing session before opening the login form. On resume, check the service
-        // even if the user switched tabs; never navigate away from an authentication/2FA page.
-        if (await VerifyLoginAsync(google, token, navigateToService: phase != 0)) return;
-        if (phase == 0)
-        {
-            journal.LoginPhases[key] = -1; checkpoint();
-            await NavigateAsync(google ? "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fwww.youtube.com%2F" :
-                "https://nid.naver.com/nidlogin.login?mode=form&url=https%3A%2F%2Fchzzk.naver.com%2F", token);
-            phase = -1;
-        }
+        if (await VerifyLoginAsync(false, token, navigateToService: phase != 0)) return;
         if (phase <= 0)
         {
-            var user = await WaitForInputAsync(google, false, token);
-            if (google)
+            if (!await Task.Run(() => On("nid.naver.com"), token))
+                await NavigateAsync("https://nid.naver.com/nidlogin.login?mode=form&url=https%3A%2F%2Fchzzk.naver.com%2F", token);
+            journal.LoginPhases[key] = -1; checkpoint();
+            var user = await WaitForInputAsync(false, false, token);
+            var password = user == null ? null : await WaitForInputAsync(false, true, token);
+            if (user == null || password == null)
             {
-                if (user != null)
-                {
-                    await Task.Run(() =>
-                    {
-                        Fill(user, credentials.UserName, "accounts.google.com");
-                        journal.LoginPhases[key] = 1; checkpoint();
-                        report?.Invoke("Google 이메일을 자동 입력했습니다.");
-                        if (On("accounts.google.com")) Invoke(DocumentButton("^(다음|Next)$"));
-                    }, token);
-                }
-                else if (await Task.Run(() => On("accounts.google.com") && Elements(Root(), ControlType.Edit).Any(e => InDocument(e) && e.Current.IsPassword), token))
-                { journal.LoginPhases[key] = 1; checkpoint(); }
+                if (await VerifyLoginAsync(false, token)) return;
+                throw new UserActionRequiredException("네이버 아이디·비밀번호 입력란을 확인하지 못했습니다. 전용 Brave의 로그인 화면에서 ‘다시 확인’을 눌러 주세요. 비밀번호는 아직 제출하지 않았습니다.", loginInputPending: true);
             }
-            else if (user != null)
+            await SubmitLoginFieldAsync(password, credentials.Password, "nid.naver.com", () =>
             {
-                var password = await WaitForInputAsync(false, true, token);
-                if (password != null)
-                    await Task.Run(() =>
-                    {
-                        Fill(user, credentials.UserName, "nid.naver.com");
-                        Fill(password, credentials.Password, "nid.naver.com");
-                        journal.LoginPhases[key] = 2; checkpoint();
-                        report?.Invoke("네이버 아이디·비밀번호를 자동 입력했습니다. 추가 인증이 있으면 직접 완료해 주세요.");
-                        if (On("nid.naver.com")) Invoke(DocumentButton("^(로그인|Log in|Sign in)$"));
-                    }, token);
-            }
+                journal.LoginPhases[key] = 2; checkpoint();
+            }, token, "^(로그인|Log in|Sign in)$", user, credentials.UserName);
+            report?.Invoke("네이버 아이디·비밀번호를 자동 입력하고 로그인을 요청했습니다. 추가 인증이 표시되면 직접 완료해 주세요.");
         }
-        if (google && journal.LoginPhases.GetValueOrDefault(key) == 1)
-        {
-            var password = await WaitForInputAsync(true, true, token);
-            if (password != null)
+        if (await VerifyLoginAsync(false, token)) return;
+        throw new UserActionRequiredException("전용 Brave에서 로그인 결과를 확인하고 추가 인증이 표시되면 직접 완료해 주세요. 비밀번호를 반복 제출하지 않고 최대 10분 동안 완료를 자동 확인합니다. 비밀번호가 틀렸다면 ‘비밀번호·주소 수정’을 사용할 수 있습니다.");
+    }
+
+    private async Task LoginGoogleAsync(Credentials credentials, Action checkpoint, CancellationToken token)
+    {
+        int phase = journal.LoginPhases.GetValueOrDefault("google");
+        void SavePhase(int updated) { phase = updated; journal.LoginPhases["google"] = updated; checkpoint(); }
+        await GoogleLoginFlow.RunAsync(phase, SavePhase,
+            ct => VerifyLoginAsync(true, ct, navigateToService: phase >= 2),
+            async ct =>
+            {
+                // Retry a still-unsubmitted login on the current Google page. A signed-out
+                // service page must return to the form instead of being treated as a challenge.
+                if (!await Task.Run(() => On("accounts.google.com"), ct))
+                    await NavigateAsync("https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F", ct);
+                SavePhase(-1);
                 await Task.Run(() =>
                 {
-                    Fill(password, credentials.Password, "accounts.google.com");
-                    journal.LoginPhases[key] = 2; checkpoint();
-                    report?.Invoke("Google 비밀번호를 자동 입력했습니다. 추가 인증이 있으면 직접 완료해 주세요.");
-                    if (On("accounts.google.com")) Invoke(DocumentButton("^(다음|Next)$"));
-                }, token);
+                    if (On("accounts.google.com")) Invoke(DocumentButton("^(다른 계정 사용|Use another account)$"));
+                }, ct);
+            },
+            async (markSubmitted, ct) =>
+            {
+                var user = await WaitForInputAsync(true, false, ct);
+                if (user == null)
+                {
+                    bool passwordPage = await Task.Run(() => On("accounts.google.com") && FindInput(true, true) != null, ct);
+                    return passwordPage ? IdentifierResult.PasswordPage : IdentifierResult.Missing;
+                }
+                await SubmitLoginFieldAsync(user, credentials.UserName, "accounts.google.com", markSubmitted, ct);
+                report?.Invoke("Google 이메일을 자동 입력하고 다음 단계를 요청했습니다.");
+                return IdentifierResult.Submitted;
+            },
+            async (markSubmitted, ct) =>
+            {
+                var password = await WaitForInputAsync(true, true, ct);
+                if (password == null) return false;
+                await SubmitLoginFieldAsync(password, credentials.Password, "accounts.google.com", markSubmitted, ct);
+                report?.Invoke("Google 비밀번호를 자동 입력하고 로그인을 요청했습니다. 추가 인증이 표시되면 직접 완료해 주세요.");
+                return true;
+            }, token);
+    }
+
+    private Task SubmitLoginFieldAsync(AutomationElement field, string text, string host, Action markSubmitted,
+        CancellationToken token, string button = "^(다음|Next)$", AutomationElement? user = null, string? userName = null) => Task.Run(() =>
+    {
+        if (user != null && userName != null) Fill(user, userName, host);
+        Fill(field, text, host);
+        var next = DocumentButton(button);
+        if (next != null && next.TryGetCurrentPattern(InvokePattern.Pattern, out var pattern))
+        {
+            token.ThrowIfCancellationRequested();
+            if (!On(host)) throw new UserActionRequiredException("로그인 주소가 바뀌어 제출을 멈췄습니다.", loginInputPending: true);
+            markSubmitted();
+            ((InvokePattern)pattern).Invoke();
         }
-        if (await VerifyLoginAsync(google, token)) return;
-        throw new UserActionRequiredException("전용 Brave에서 추가 인증을 완료해 주세요. 비밀번호를 반복 제출하지 않고 최대 10분 동안 로그인 완료를 자동 확인합니다. 비밀번호가 틀렸다면 ‘비밀번호·주소 수정’을 사용할 수 있습니다.");
+        else
+        {
+            // Enter submits the observed login field even when Chromium does not expose
+            // an InvokePattern for the page's Next button. Never send it to another window.
+            Focus(field);
+            if (!On(host) || Native.GetForegroundWindow() != window || !field.Current.HasKeyboardFocus)
+                throw new UserActionRequiredException("로그인 입력란의 포커스를 확인하지 못해 제출을 멈췄습니다.", loginInputPending: true);
+            token.ThrowIfCancellationRequested();
+            markSubmitted();
+            Press(0x0D);
+        }
+    }, token);
+
+    private AutomationElement? FindInput(bool google, bool password)
+    {
+        return new[] { ControlType.Edit, ControlType.ComboBox }.SelectMany(type => Elements(Root(), type))
+            .FirstOrDefault(e => InDocument(e) && e.Current.IsEnabled &&
+                (password ? e.Current.IsPassword : BrowserDetection.IsUserInput(google, e.Current.Name,
+                    e.Current.AutomationId, e.Current.IsPassword, e.Current.HelpText, e.Current.LabeledBy?.Current.Name ?? "")));
     }
 
     private async Task<AutomationElement?> WaitForInputAsync(bool google, bool password, CancellationToken token)
     {
-        for (int attempt = 0; attempt < 40; attempt++)
+        for (int attempt = 0; attempt < 120; attempt++)
         {
             token.ThrowIfCancellationRequested();
-            var field = await Task.Run(() =>
+            try
             {
-                if (!On(google ? "accounts.google.com" : "nid.naver.com")) return null;
-                return Elements(Root(), ControlType.Edit).FirstOrDefault(e => InDocument(e) && e.Current.IsEnabled &&
-                    (password ? e.Current.IsPassword : BrowserDetection.IsUserInput(google, e.Current.Name, e.Current.AutomationId, e.Current.IsPassword)));
-            }, token);
-            if (field != null) return field;
-            if (google && !password && await Task.Run(() => On("accounts.google.com") && Elements(Root(), ControlType.Edit).Any(e => InDocument(e) && e.Current.IsPassword), token)) return null;
-            // A successful redirect needs no more credential input.
-            if (await Task.Run(() => BrowserDetection.IsServiceAddress(google, Address()), token)) return null;
-            if (attempt < 39) await Task.Delay(500, token);
+                var field = await Task.Run(() => On(google ? "accounts.google.com" : "nid.naver.com") ? FindInput(google, password) : null, token);
+                if (field != null) return field;
+                if (google && !password && await Task.Run(() => On("accounts.google.com") && FindInput(true, true) != null, token)) return null;
+                if (await Task.Run(() => BrowserDetection.IsServiceAddress(google, Address()), token)) return null;
+            }
+            catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException)
+            { /* Google replaces the form and its labels while advancing to the next screen. */ }
+            if (attempt < 119) await Task.Delay(500, token);
         }
+        await Task.Run(() =>
+        {
+            bool official = On(google ? "accounts.google.com" : "nid.naver.com");
+            int inputs = new[] { ControlType.Edit, ControlType.ComboBox }.SelectMany(type => Elements(Root(), type)).Count(InDocument);
+            report?.Invoke($"{(google ? "Google" : "네이버")} {(password ? "비밀번호" : "이메일·아이디")} 입력 점검: 공식 로그인 주소 확인={(official ? "예" : "아니요")}, 문서 입력란={inputs}개. 계정 값은 기록하지 않습니다.");
+        }, token);
         return null;
     }
 

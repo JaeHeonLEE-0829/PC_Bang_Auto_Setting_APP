@@ -104,9 +104,16 @@ public static class BrowserDetection
         ? BrowserAutomation.IsTrustedAddress(address, "accounts.google.com")
         : BrowserAutomation.IsTrustedAddress(address, "nid.naver.com");
 
-    public static bool IsUserInput(bool google, string name, string id, bool password) => !password && (google
-        ? id == "identifierId" || Regex.IsMatch(name, "이메일|휴대전화|Email|phone", RegexOptions.IgnoreCase)
-        : id == "id" || Regex.IsMatch(name, "아이디|전화번호|Username|ID", RegexOptions.IgnoreCase));
+    public static bool IsUserInput(bool google, string name, string id, bool password, string help = "", string label = "")
+    {
+        if (password) return false;
+        string description = string.Join(" ", name, id, help, label);
+        // An email-delivered OTP also contains the word email. Never type an account into it.
+        if (Regex.IsMatch(description, "인증.?코드|확인.?코드|일회용|verification.?code|one.?time|(^|[^a-z])(otp|totp|code)([^a-z]|$)", RegexOptions.IgnoreCase)) return false;
+        return google
+            ? id == "identifierId" || Regex.IsMatch(string.Join(" ", name, help, label), "이메일|휴대전화|Email|phone", RegexOptions.IgnoreCase)
+            : id == "id" || Regex.IsMatch(string.Join(" ", name, help, label), "아이디|전화번호|Username|ID", RegexOptions.IgnoreCase);
+    }
 
     public static bool DocumentAddressMatches(string displayed, string full)
     {

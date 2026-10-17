@@ -59,7 +59,7 @@ public sealed class VaultEditor : Window
         Add(panel, "집 PC AnyDesk 주소 · 비워두면 자동 연결 안 함", anyDeskAddress);
         Add(panel, "보관함 암호 · 10자 이상", master); Add(panel, "보관함 암호 다시 입력", confirm);
         var error = new TextBlock { Foreground = System.Windows.Media.Brushes.Firebrick, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 12, 0, 0) }; panel.Children.Add(error);
-        var save = new Button { Content = "암호화하고 저장 위치 선택", Style = (Style)FindResource("PrimaryButton"), Margin = new Thickness(0, 14, 0, 0) };
+        var save = new Button { Content = existing == null ? "암호화하고 저장 위치 선택" : "암호화하고 변경 저장", Style = (Style)FindResource("PrimaryButton"), Margin = new Thickness(0, 14, 0, 0) };
         save.Click += async (_, _) =>
         {
             if (master.Password != confirm.Password) { error.Text = "보관함 암호가 서로 다릅니다."; return; }

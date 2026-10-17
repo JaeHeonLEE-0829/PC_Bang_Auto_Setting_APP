@@ -57,7 +57,7 @@ public sealed class SetupCoordinator
                         Continuation choice;
                         using var monitorStop = CancellationTokenSource.CreateLinkedTokenSource(token);
                         var monitor = !continuation.Task.IsCompleted && (step.Id is "naver" or "google") && (stepRunner == null || loginProbe != null)
-                            ? MonitorLoginAsync(step.Id, continuation, monitorStop.Token) : Task.CompletedTask;
+                            ? MonitorLoginAsync(step.Id, continuation, ex.LoginInputPending, monitorStop.Token) : Task.CompletedTask;
                         try { choice = await continuation.Task.WaitAsync(token); }
                         finally
                         {
@@ -108,7 +108,7 @@ public sealed class SetupCoordinator
         Logged?.Invoke("이전 전용 브라우저와 설치 상태를 이어갑니다.");
     }
 
-    private async Task MonitorLoginAsync(string id, TaskCompletionSource<Continuation> pending, CancellationToken token)
+    private async Task MonitorLoginAsync(string id, TaskCompletionSource<Continuation> pending, bool loginInputPending, CancellationToken token)
     {
         bool confirmed = await AuthenticationWaiter.WaitAsync(async probeToken =>
         {
@@ -122,7 +122,9 @@ public sealed class SetupCoordinator
         }, AuthenticationWaiter.AutomaticWindow, TimeSpan.FromSeconds(2), token);
         if (confirmed) pending.TrySetResult(Continuation.LoginDetected);
         else if (!token.IsCancellationRequested && WaitingStepId == id)
-            Update(id, StepState.WaitingForUser, "10분 동안 자동 확인했습니다. 인증을 계속 완료한 뒤 ‘다시 확인’을 누를 수 있습니다. 비밀번호 수정도 가능합니다.");
+            Update(id, StepState.WaitingForUser, loginInputPending
+                ? "로그인 자동 입력이 아직 완료되지 않았습니다. 전용 Brave의 이메일·비밀번호 화면을 확인한 뒤 ‘다시 확인’을 눌러 주세요. 추가 인증 단계로 판정하지 않았습니다."
+                : "10분 동안 자동 확인했습니다. 인증을 계속 완료한 뒤 ‘다시 확인’을 누를 수 있습니다. 비밀번호 수정도 가능합니다.");
     }
 
     public void UpdateVault(VaultData previous, VaultData updated)
