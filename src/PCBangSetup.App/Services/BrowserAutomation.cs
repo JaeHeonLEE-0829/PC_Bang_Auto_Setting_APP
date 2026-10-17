@@ -8,7 +8,7 @@ namespace PCBangSetup.App.Services;
 
 /// <summary>Only the browser process launched with this session's own profile is targeted.
 /// No WebDriver, remote debugging endpoint, clipboard or cookie migration is used.</summary>
-public sealed class BrowserAutomation(SessionJournal journal, JournalStore store, Action<string>? report = null)
+public sealed partial class BrowserAutomation(SessionJournal journal, JournalStore store, Action<string>? report = null)
 {
     private IntPtr window;
     private string Profile => PathSafety.Child(store.SessionPath(journal), "Profile");
@@ -19,7 +19,7 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
         if (TryBindWindow()) return;
         Directory.CreateDirectory(Profile);
         using var process = ProcessTools.Start(journal.BraveExecutable!, "--user-data-dir=" + Profile,
-            "--no-first-run", "--no-default-browser-check", "--disable-background-mode", "--force-renderer-accessibility=complete", "about:blank");
+            "--no-first-run", "--no-default-browser-check", "--disable-background-mode", "--force-renderer-accessibility=complete", BrowserSettingsRules.GoogleHome);
         journal.Processes.Add(ProcessTools.Track(process));
         store.Save(journal);
         for (int i = 0; i < 60; i++)
@@ -193,7 +193,7 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
 
     public Task EnsureServiceTabAsync(bool google, CancellationToken token) => EnsureTabAsync(google ? BrowserTabPurpose.YouTube : BrowserTabPurpose.Chzzk, token);
     private Task EnsureTabAsync(BrowserTabPurpose purpose, CancellationToken token) => ServiceTabRouter.EnsureAsync(purpose,
-        ct => Task.Run(() => Address(false), ct), ReadTabs, SelectTabAsync, CreateTabAsync, NavigateAsync, token);
+        ct => Task.Run(() => CurrentTabAddress(), ct), ReadTabs, SelectTabAsync, CreateTabAsync, NavigateAsync, token);
 
     public Task<string> ServiceTabsDiagnosticAsync(CancellationToken token) => Task.Run(() =>
     {

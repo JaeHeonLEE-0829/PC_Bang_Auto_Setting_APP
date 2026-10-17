@@ -2,7 +2,7 @@ using PCBangSetup.Core;
 
 namespace PCBangSetup.App.Services;
 
-public enum BrowserTabPurpose { Chzzk, YouTube, Extensions }
+public enum BrowserTabPurpose { Chzzk, YouTube, Extensions, Settings }
 public sealed record BrowserTab(string Id, string Title, bool Selected);
 
 public static class ServiceTabRouter
@@ -11,6 +11,7 @@ public static class ServiceTabRouter
     {
         BrowserTabPurpose.Chzzk => "https://chzzk.naver.com/",
         BrowserTabPurpose.YouTube => "https://www.youtube.com/",
+        BrowserTabPurpose.Settings => "brave://settings/appearance",
         _ => "https://chromewebstore.google.com/"
     };
 
@@ -18,6 +19,7 @@ public static class ServiceTabRouter
     {
         BrowserTabPurpose.Chzzk => BrowserDetection.IsServiceAddress(false, address) || BrowserDetection.IsAuthenticationAddress(false, address),
         BrowserTabPurpose.YouTube => BrowserDetection.IsServiceAddress(true, address) || BrowserDetection.IsAuthenticationAddress(true, address),
+        BrowserTabPurpose.Settings => BrowserSettingsRules.IsSettingsAddress(address),
         _ => BrowserAutomation.IsTrustedAddress(address, "chromewebstore.google.com")
     };
 
@@ -25,6 +27,7 @@ public static class ServiceTabRouter
     {
         BrowserTabPurpose.Chzzk => new[] { "치지직", "CHZZK", "네이버", "NAVER" },
         BrowserTabPurpose.YouTube => new[] { "YouTube", "Google" },
+        BrowserTabPurpose.Settings => new[] { "설정", "Settings" },
         _ => new[] { "Chrome 웹 스토어", "Chrome 웹스토어", "Chrome Web Store" }
     }).Any(name => title.Contains(name, StringComparison.OrdinalIgnoreCase));
 

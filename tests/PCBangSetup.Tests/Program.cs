@@ -31,8 +31,8 @@ if (args.Length == 1 && args[0] == "--process-tracking-child")
 
 if (args.Length == 2 && args[0] == "--check-extension-profile")
 {
-    foreach (var (name, id) in new[] { ("Decibel Limiter", SetupCatalog.DecibelId), ("Auto CHZZK", SetupCatalog.ChzzkId) })
-        Console.WriteLine(name + ": " + BrowserDetection.ReadExtension(args[1], id));
+    foreach (var extension in SetupCatalog.Extensions)
+        Console.WriteLine(extension.Key + ": " + BrowserDetection.ReadExtension(args[1], extension.Value));
     return 0;
 }
 
@@ -116,6 +116,120 @@ const string password = "테스트용-보관함-암호-1234";
 var data = new VaultData { Name = "테스트 세팅", Naver = new Credentials("naver-test", "Naver-secret-123"), Google = new Credentials("test@example.test", "Google-secret-456"), AnyDeskPassword = "AnyDesk-synthetic-test-secret", AnyDeskRememberLogin = true };
 var vault = new VaultService();
 var encrypted = vault.Encrypt(data, password);
+
+Test("Progress treats new steps and unknown historical IDs consistently without inventing completion", () =>
+{
+    var states = new Dictionary<string, StepState> { ["brave"] = StepState.Completed, ["old-removed-step"] = StepState.Completed };
+    var progress = SetupProgress.Capture(states, SetupActivity.Idle);
+    Check(progress.Total == SetupCatalog.Steps.Length && progress.Automatic == 1 && progress.Resolved == 1 && progress.Percent < 100);
+    Check(SetupCatalog.Steps.Any(s => s.Id == "pip") && SetupCatalog.Steps.Any(s => s.Id == "browserdefaults"));
+});
+Test("Authentication waiting cannot increase progress or claim success", () =>
+{
+    var states = new Dictionary<string, StepState> { ["brave"] = StepState.Completed, ["google"] = StepState.WaitingForUser };
+    var progress = SetupProgress.Capture(states, SetupActivity.SettingUp);
+    Check(progress.Resolved == 1 && progress.Tone == ProgressTone.Waiting && progress.Heading == "입력 대기");
+    Check(progress.Detail.Contains("YouTube") && !progress.IsIndeterminate);
+});
+Test("Manual login and skipped steps remain visibly distinct at the end of processing", () =>
+{
+    var states = SetupCatalog.Steps.ToDictionary(s => s.Id, _ => StepState.Completed);
+    states["google"] = StepState.UserConfirmed; states["pip"] = StepState.Skipped;
+    var progress = SetupProgress.Capture(states, SetupActivity.Idle);
+    Check(progress.Percent == 100 && progress.Automatic == states.Count - 2 && progress.Manual == 1 && progress.Skipped == 1);
+    Check(progress.Heading == "세팅 처리 종료" && progress.Tone == ProgressTone.Waiting && progress.CountText.Contains("직접 확인 1"));
+});
+Test("Failed and cancelled steps never become full progress", () =>
+{
+    var states = SetupCatalog.Steps.ToDictionary(s => s.Id, _ => StepState.Completed);
+    states["pip"] = StepState.Failed;
+    var failed = SetupProgress.Capture(states, SetupActivity.Idle);
+    Check(failed.Percent < 100 && failed.Tone == ProgressTone.Error);
+    states["pip"] = StepState.Cancelled;
+    var cancelled = SetupProgress.Capture(states, SetupActivity.Idle);
+    Check(cancelled.Percent < 100 && cancelled.Heading == "세팅 중단");
+});
+Test("Cleanup shows an honest indeterminate state and clears prior setup completion", () =>
+{
+    var states = SetupCatalog.Steps.ToDictionary(s => s.Id, _ => StepState.Completed);
+    var cleaning = SetupProgress.Capture(states, SetupActivity.CleaningUp);
+    Check(cleaning.IsIndeterminate && cleaning.PercentText == "정리 중");
+    var incomplete = SetupProgress.Capture(states, SetupActivity.CleanupIncomplete);
+    Check(incomplete.Tone == ProgressTone.Error && incomplete.Heading == "정리 확인 필요" && incomplete.Percent == 0 && incomplete.PercentText == "확인 필요");
+    var cleaned = SetupProgress.Capture(states, SetupActivity.Cleaned);
+    Check(cleaned.Resolved == 0 && cleaned.Heading == "정리 완료" && !cleaned.IsIndeterminate && cleaned.PercentText == "완료" && cleaned.Percent == 100);
+});
+Test("PiP uses the requested Google store item and has its own installation step", () =>
+{
+    Check(SetupCatalog.Extensions["pip"] == "hkgfoiooedgoejojocmhlaklaeopbecg");
+    Check(SetupCatalog.Extensions.Values.Distinct().Count() == 3);
+    Check(SetupCatalog.Extensions.All(e => SetupCatalog.Steps.Count(s => s.Id == e.Key) == 1));
+});
+Test("Settings changes require exact internal Brave settings addresses", () =>
+{
+    Check(BrowserSettingsRules.IsSettingsAddress("brave://settings/appearance", "/appearance"));
+    Check(BrowserSettingsRules.IsSettingsAddress("chrome://settings/search/defaultSearch", "/search/defaultSearch"));
+    foreach (var url in new[] { "https://settings/appearance", "https://example.test/brave://settings/appearance", "brave://settings.evil/appearance", "brave://user@settings/appearance", "brave://settings:80/appearance", "brave://settings/appearance?next=Google", "brave://settings/appearance#Google", " brave://settings/appearance", "brave://settings/search" })
+        Check(!BrowserSettingsRules.IsSettingsAddress(url, "/appearance"), url);
+    Check(!BrowserSettingsRules.IsGoogleHome("https://www.google.com.evil/") && !BrowserSettingsRules.IsGoogleChoice("Google fake"));
+});
+Test("Home settings match their own controls and exclude private search choices", () =>
+{
+    Check(BrowserSettingsRules.IsHomeToggle("홈 버튼 표시") && BrowserSettingsRules.IsHomeToggle("Show home button"));
+    Check(BrowserSettingsRules.IsHomeRadio("custom-input", "") && !BrowserSettingsRules.IsHomeRadio("", "New tab page"));
+    Check(BrowserSettingsRules.IsHomeInput("customHomePage", "", "") && !BrowserSettingsRules.IsHomeInput("input", "Password", ""));
+    Check(BrowserSettingsRules.IsNormalSearchCombo("Search engine used in the address bar"));
+    Check(BrowserSettingsRules.IsNormalSearchCombo("주소 표시줄에서 사용되는 검색 엔진"));
+    Check(!BrowserSettingsRules.IsNormalSearchCombo("Private window search engine used in the address bar"));
+});
+AsyncTest("Google defaults require readback and retry only settings still incomplete", async () =>
+{
+    bool home = false, search = false, allowSearch = false; int homeWrites = 0, searchWrites = 0;
+    Task SetHome(CancellationToken _) { homeWrites++; home = true; return Task.CompletedTask; }
+    Task SetSearch(CancellationToken _) { searchWrites++; search = allowSearch; return Task.CompletedTask; }
+    try { await GoogleDefaultsFlow.EnsureAsync(_ => Task.FromResult(home), SetHome, _ => Task.FromResult(search), SetSearch, CancellationToken.None); throw new Exception("Unverified setting was accepted"); }
+    catch (UserActionRequiredException) { }
+    Check(homeWrites == 1 && searchWrites == 1);
+    allowSearch = true;
+    await GoogleDefaultsFlow.EnsureAsync(_ => Task.FromResult(home), SetHome, _ => Task.FromResult(search), SetSearch, CancellationToken.None);
+    Check(homeWrites == 1 && searchWrites == 2 && home && search);
+});
+AsyncTest("Existing Google defaults perform no writes and cancellation cannot change settings", async () =>
+{
+    int writes = 0;
+    Task Write(CancellationToken _) { writes++; return Task.CompletedTask; }
+    await GoogleDefaultsFlow.EnsureAsync(_ => Task.FromResult(true), Write, _ => Task.FromResult(true), Write, CancellationToken.None);
+    using var stop = new CancellationTokenSource(); stop.Cancel();
+    try { await GoogleDefaultsFlow.EnsureAsync(_ => Task.FromResult(false), Write, _ => Task.FromResult(false), Write, stop.Token); throw new Exception("Cancellation ignored"); }
+    catch (OperationCanceledException) { }
+    Check(writes == 0);
+});
+AsyncTest("An old six-step session adds PiP and defaults while preserving installs and authentication phases", async () =>
+{
+    var store = Store(Area()); var journal = new SessionJournal { AnyDeskConnectionRequested = true };
+    foreach (string id in new[] { "brave", "decibel", "autochzzk", "naver", "google", "anydesk" }) journal.Steps[id] = StepState.Completed;
+    journal.LoginPhases["naver"] = 2; journal.LoginPhases["google"] = 2;
+    store.Save(journal); var calls = new List<string>();
+    var engine = new SetupCoordinator(store, (id, _, _, _) => { calls.Add(id); return Task.CompletedTask; });
+    engine.ResumeSession(journal.Id);
+    Check(engine.Journal!.Steps["pip"] == StepState.Pending && engine.Journal.Steps["browserdefaults"] == StepState.Pending);
+    Check(engine.Journal.LoginPhases["naver"] == 2 && engine.Journal.LoginPhases["google"] == 2);
+    await engine.RunAsync(new VaultData(), true, CancellationToken.None);
+    Check(calls.SequenceEqual(new[] { "browserdefaults", "pip", "naver", "google" }));
+    Check(engine.Journal.Steps["brave"] == StepState.Completed && engine.Journal.AnyDeskConnectionRequested);
+});
+AsyncTest("Unverified homepage changes cannot advance into search settings", async () =>
+{
+    int searchCalls = 0;
+    try
+    {
+        await GoogleDefaultsFlow.EnsureAsync(_ => Task.FromResult(false), _ => Task.CompletedTask,
+            _ => { searchCalls++; return Task.FromResult(true); }, _ => { searchCalls++; return Task.CompletedTask; }, CancellationToken.None);
+        throw new Exception("Unverified homepage was accepted");
+    }
+    catch (UserActionRequiredException) { }
+    Check(searchCalls == 0);
+});
 
 Test("Legacy vaults default to manual AnyDesk authentication without remembered tokens", () =>
 {
@@ -398,6 +512,19 @@ AsyncTest("Extension retries get a work tab without replacing either viewing pag
     Check(browser.Urls.Count == 3 && browser.Navigations == 1);
     Check(browser.Urls["youtube"].EndsWith("v=example") && browser.Urls["chzzk"] == "https://chzzk.naver.com/");
 });
+AsyncTest("Google settings use a separate trusted tab and preserve both viewing URLs on retries", async () =>
+{
+    var browser = new TabTestBrowser("chzzk", "CHZZK", "https://chzzk.naver.com/live/example");
+    browser.Add("youtube", "YouTube", "https://www.youtube.com/watch?v=example");
+    browser.Add("spoof", "Settings", "https://example.test/settings"); browser.Selected = "youtube";
+    await browser.Ensure(BrowserTabPurpose.Settings);
+    string settings = browser.Selected;
+    browser.Selected = "chzzk";
+    await browser.Ensure(BrowserTabPurpose.Settings);
+    Check(browser.Urls.Count == 4 && browser.Selected == settings && browser.Navigations == 1);
+    Check(browser.Urls["chzzk"].EndsWith("/live/example") && browser.Urls["youtube"].EndsWith("v=example"));
+    Check(browser.Urls["spoof"] == "https://example.test/settings");
+});
 AsyncTest("A service-like tab title does not authorize reusing or overwriting an unrelated website", async () =>
 {
     var browser = new TabTestBrowser("other", "My page", "https://example.test/");
@@ -531,15 +658,15 @@ Test("HTTPS origin validation excludes spoofed hosts, ports and userinfo", () =>
     foreach (var address in new[] { "accounts.google.com", "http://accounts.google.com", "https://accounts.google.com.attacker.test", "https://accounts.google.com@attacker.test", "https://accounts.google.com:444", "javascript:alert(1)", "https://accounts.google.com\n.attacker.test" })
         Check(!BrowserAutomation.IsTrustedAddress(address, "accounts.google.com"), address);
 });
-JsonObject ExtensionEntry() => new() { ["manifest"] = new JsonObject { ["version"] = "2.8" }, ["path"] = SetupCatalog.ChzzkId + "\\2.8_0", ["disable_reasons"] = new JsonArray() };
-string ExtensionProfile(JsonObject entry, string preferenceFile = "Secure Preferences", bool installed = true)
+JsonObject ExtensionEntry(string id = SetupCatalog.ChzzkId) => new() { ["manifest"] = new JsonObject { ["version"] = "2.8" }, ["path"] = id + "\\2.8_0", ["disable_reasons"] = new JsonArray() };
+string ExtensionProfile(JsonObject entry, string preferenceFile = "Secure Preferences", bool installed = true, string id = SetupCatalog.ChzzkId)
 {
     var profile = Area(); var folder = Path.Combine(profile, "Default"); Directory.CreateDirectory(folder);
-    var preferences = new JsonObject { ["extensions"] = new JsonObject { ["settings"] = new JsonObject { [SetupCatalog.ChzzkId] = entry } } };
+    var preferences = new JsonObject { ["extensions"] = new JsonObject { ["settings"] = new JsonObject { [id] = entry } } };
     File.WriteAllText(Path.Combine(folder, preferenceFile), preferences.ToJsonString());
     if (installed)
     {
-        var extension = Path.Combine(folder, "Extensions", SetupCatalog.ChzzkId, "2.8_0"); Directory.CreateDirectory(extension);
+        var extension = Path.Combine(folder, "Extensions", id, "2.8_0"); Directory.CreateDirectory(extension);
         File.WriteAllText(Path.Combine(extension, "manifest.json"), "{\"version\":\"2.8\",\"manifest_version\":3}");
     }
     return profile;
@@ -550,6 +677,14 @@ Test("Installed Brave extensions without the legacy state field are recognized",
     Check(BrowserDetection.ReadExtension(ExtensionProfile(entry), SetupCatalog.ChzzkId) == ExtensionInstallationState.Enabled);
     var noReasons = ExtensionEntry(); noReasons.Remove("disable_reasons");
     Check(BrowserDetection.ReadExtension(ExtensionProfile(noReasons), SetupCatalog.ChzzkId) == ExtensionInstallationState.Enabled);
+});
+Test("PiP registration must match its installed manifest and never accept disabled or missing files", () =>
+{
+    string id = SetupCatalog.PipId;
+    Check(BrowserDetection.ReadExtension(ExtensionProfile(ExtensionEntry(id), id: id), id) == ExtensionInstallationState.Enabled);
+    Check(BrowserDetection.ReadExtension(ExtensionProfile(ExtensionEntry(id), installed: false, id: id), id) == ExtensionInstallationState.NotInstalled);
+    var disabled = ExtensionEntry(id); disabled["disable_reasons"] = new JsonArray(1);
+    Check(BrowserDetection.ReadExtension(ExtensionProfile(disabled, id: id), id) == ExtensionInstallationState.Disabled);
 });
 Test("Legacy extension preferences and numeric disable reasons remain compatible", () =>
 {

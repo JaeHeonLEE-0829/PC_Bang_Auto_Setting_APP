@@ -76,11 +76,18 @@ public static class SetupCatalog
 {
     public const string DecibelId = "jhdflfacjalpcajleapijmclnbilnjlh";
     public const string ChzzkId = "allhnmkjihlbpgmlkckolpfbnmphbplh";
+    public const string PipId = "hkgfoiooedgoejojocmhlaklaeopbecg";
+    public static readonly IReadOnlyDictionary<string, string> Extensions = new Dictionary<string, string>
+    {
+        ["decibel"] = DecibelId, ["autochzzk"] = ChzzkId, ["pip"] = PipId
+    };
     public static readonly (string Id, string Name, string Description)[] Steps =
     [
         ("brave", "Brave 브라우저", "기존 설치 확인 · 전용 프로필 준비"),
+        ("browserdefaults", "Google 기본 설정", "전용 Brave의 홈페이지 · 주소창 검색엔진 설정"),
         ("decibel", "데시벨 리미터", "브라우저 탭의 갑작스러운 큰 소리 제한"),
         ("autochzzk", "오토 치지직", "공식 Chrome 웹 스토어 확장 설치"),
+        ("pip", "Picture-in-Picture · Google", "영상을 항상 위 작은 창으로 시청 · Alt+P"),
         ("naver", "치지직 로그인", "네이버 로그인 · 추가 인증 시 대기"),
         ("google", "YouTube 로그인", "Google 로그인 · 추가 인증 시 대기"),
         ("anydesk", "AnyDesk", "집 PC 주소 자동 전달 · 연결 요청")

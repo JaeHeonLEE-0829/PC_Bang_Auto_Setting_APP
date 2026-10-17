@@ -192,11 +192,12 @@ public sealed class SetupCoordinator
     private async Task RunStepAsync(string id, VaultData vault, bool resume, CancellationToken token)
     {
         if (stepRunner != null) { await stepRunner(id, vault, resume, token); return; }
+        if (SetupCatalog.Extensions.TryGetValue(id, out var extensionId))
+        { await browser!.InstallExtensionAsync(extensionId, resume, token); return; }
         switch (id)
         {
             case "brave": await PrepareBraveAsync(token); break;
-            case "decibel": await browser!.InstallExtensionAsync(SetupCatalog.DecibelId, resume, token); break;
-            case "autochzzk": await browser!.InstallExtensionAsync(SetupCatalog.ChzzkId, resume, token); break;
+            case "browserdefaults": await browser!.ConfigureGoogleDefaultsAsync(token); break;
             case "naver":
             case "google":
                 var credentials = id == "google" ? vault.Google : vault.Naver;

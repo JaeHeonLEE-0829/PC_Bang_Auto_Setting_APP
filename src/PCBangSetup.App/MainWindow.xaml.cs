@@ -24,6 +24,9 @@ public partial class MainWindow : Window
     private CancellationTokenSource? cancellation;
     private Task? operation;
     private readonly string[] args;
+    private SetupActivity activity;
+    private ProgressOverlayWindow? progressOverlay;
+    private bool overlayRequested;
 
     public MainWindow(string[] args)
     {
@@ -34,6 +37,7 @@ public partial class MainWindow : Window
         coordinator.Updated += update => Dispatcher.Invoke(() =>
         {
             Steps.First(s => s.Id == update.Id).Set(update.State, update.Message);
+            RefreshProgress();
             if (update.State is StepState.WaitingForUser or StepState.Failed) { System.Media.SystemSounds.Asterisk.Play(); AppendLog(update.Message); }
         });
         coordinator.Logged += message => Dispatcher.Invoke(() => AppendLog(message));
@@ -44,6 +48,7 @@ public partial class MainWindow : Window
             RefreshButtons();
         });
         Loaded += OnLoaded;
+        Closed += (_, _) => { progressOverlay?.Close(); progressOverlay = null; };
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
@@ -51,6 +56,7 @@ public partial class MainWindow : Window
         DriveLabel.Text = string.Join("\n", DriveInfo.GetDrives().Where(d => d.DriveType == DriveType.Removable && d.IsReady).Select(d => $"{d.Name}  {d.VolumeLabel}"));
         if (DriveLabel.Text.Length == 0) DriveLabel.Text = "연결된 USB 없음\n다운로드 방식으로 사용 가능";
         RefreshRecovery();
+        RefreshProgress();
         if (args.Length >= 2 && args[0] == "--smoke")
         {
             await Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
@@ -111,7 +117,31 @@ public partial class MainWindow : Window
         StopButton.Visibility = busy && cancellable ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    private void SetBusy(bool value, bool canCancel = false) { busy = value; cancellable = canCancel; RefreshButtons(); if (!value) WaitPanel.Visibility = Visibility.Collapsed; }
+    private void SetBusy(bool value, bool canCancel = false) { busy = value; cancellable = canCancel; RefreshButtons(); if (!value) WaitPanel.Visibility = Visibility.Collapsed; RefreshProgress(); }
+    private void OverlayToggleChanged(object sender, RoutedEventArgs e) { if (IsLoaded) RefreshProgress(); }
+    private void RefreshProgress()
+    {
+        var snapshot = SetupProgress.Capture(Steps.ToDictionary(s => s.Id, s => s.State), activity);
+        ProgressHeading.Text = snapshot.Heading;
+        ProgressDetail.Text = snapshot.Detail;
+        ProgressCount.Text = snapshot.CountText;
+        ProgressPercent.Text = snapshot.PercentText;
+        ProgressGauge.Value = snapshot.Percent;
+        ProgressGauge.IsIndeterminate = snapshot.IsIndeterminate;
+        if (!overlayRequested || OverlayToggle.IsChecked != true) { progressOverlay?.Hide(); return; }
+        try
+        {
+            progressOverlay ??= new ProgressOverlayWindow();
+            progressOverlay.Update(snapshot);
+            if (!progressOverlay.IsVisible) progressOverlay.Show();
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+        {
+            progressOverlay?.Close(); progressOverlay = null;
+            OverlayToggle.IsChecked = false;
+            AppendLog("항상 위 진행도 창을 표시하지 못했습니다. 본창의 진행도로 계속 확인할 수 있습니다.");
+        }
+    }
     private void AppendLog(string text)
     {
         string line = $"{DateTime.Now:HH:mm}  {text}";
@@ -261,11 +291,12 @@ public partial class MainWindow : Window
         if (vault == null || busy) return;
         if (!onlyFailed)
             foreach (var row in Steps) row.Set(StepState.Pending, SetupCatalog.Steps.First(s => s.Id == row.Id).Description);
+        activity = SetupActivity.SettingUp; overlayRequested = true;
         SetBusy(true, true); cancellation?.Dispose(); cancellation = new CancellationTokenSource();
         var currentVault = vault;
         try { operation = Task.Run(() => coordinator.RunAsync(currentVault, onlyFailed, cancellation.Token)); await operation; }
         catch (Exception ex) { AppendLog(SetupCoordinator.SafeMessage(ex)); }
-        finally { SetBusy(false); }
+        finally { activity = SetupActivity.Idle; SetBusy(false); }
     }
 
     private void StopSetup(object sender, RoutedEventArgs e) { cancellation?.Cancel(); AppendLog("중단을 요청했습니다. 진행 중인 설치는 종료를 기다립니다."); }
@@ -280,6 +311,7 @@ public partial class MainWindow : Window
     private async Task<bool> CleanupAll()
     {
         if (busy) return false;
+        activity = SetupActivity.CleaningUp; overlayRequested = true;
         SetBusy(true);
         try
         {
@@ -287,11 +319,12 @@ public partial class MainWindow : Window
             var pending = PendingSessions().ToArray();
             var errors = await Task.Run(() => coordinator.CleanupAsync(pending));
             ClearVault();
-            if (errors.Count > 0) { foreach (var error in errors) AppendLog(error); MessageBox.Show(this, string.Join("\n", errors), "정리가 필요한 항목"); return false; }
+            if (errors.Count > 0) { activity = SetupActivity.CleanupIncomplete; RefreshProgress(); foreach (var error in errors) AppendLog(error); MessageBox.Show(this, string.Join("\n", errors), "정리가 필요한 항목"); return false; }
             foreach (var row in Steps) row.Set(StepState.Pending, SetupCatalog.Steps.First(s => s.Id == row.Id).Description);
+            activity = SetupActivity.Cleaned;
             AppendLog("정리 완료. 원본 보관함 위치: " + (sourceVault ?? "등록되지 않음")); return true;
         }
-        catch (Exception ex) { AppendLog(SetupCoordinator.SafeMessage(ex)); return false; }
+        catch (Exception ex) { activity = SetupActivity.CleanupIncomplete; AppendLog(SetupCoordinator.SafeMessage(ex)); return false; }
         finally { SetBusy(false); RefreshRecovery(); }
     }
 
