@@ -99,7 +99,7 @@ public partial class MainWindow : Window
     {
         bool active = coordinator.Journal is { Cleaned: false };
         StartButton.IsEnabled = !busy && vault != null && recovered.Count == 0 && !active;
-        RetryButton.IsEnabled = !busy && vault != null && active && Steps.Any(s => s.State is StepState.Pending or StepState.Failed or StepState.Cancelled);
+        RetryButton.IsEnabled = !busy && vault != null && active && Steps.Any(s => s.State is StepState.Pending or StepState.Failed or StepState.Cancelled or StepState.Skipped);
         CleanupButton.IsEnabled = !busy && (active || recovered.Count > 0);
         OpenVaultButton.IsEnabled = NewVaultButton.IsEnabled = !busy && !active;
         ExportButton.IsEnabled = !busy && encryptedVault != null;
@@ -231,7 +231,12 @@ public partial class MainWindow : Window
     }
 
     private async void StartSetup(object sender, RoutedEventArgs e) => await RunSetup(false);
-    private async void RetrySetup(object sender, RoutedEventArgs e) => await RunSetup(true);
+    private async void RetrySetup(object sender, RoutedEventArgs e)
+    {
+        if (busy || vault == null) return;
+        coordinator.RetrySkippedSteps();
+        await RunSetup(true);
+    }
     private async void ResumeSetup(object sender, RoutedEventArgs e)
     {
         if (busy || vault == null || recovered.Count != 1) return;

@@ -475,6 +475,24 @@ AsyncTest("Cancellation during authentication leaves a recoverable session", asy
     engine.WaitingChanged += waiting => { if (waiting) cancellation.Cancel(); };
     await engine.RunAsync(data, false, cancellation.Token); Check(engine.Journal!.Steps["naver"] == StepState.Cancelled); Check(store.Recover().Sessions.Count == 1);
 });
+AsyncTest("An explicit retry restores skipped extensions without rerunning completed setup", async () =>
+{
+    var calls = new Dictionary<string, int>(); bool allowInstall = false; var store = Store(Area());
+    var engine = new SetupCoordinator(store, (id, _, _, _) =>
+    {
+        calls[id] = calls.GetValueOrDefault(id) + 1;
+        if (id == "decibel" && !allowInstall) throw new UserActionRequiredException("Install extension");
+        return Task.CompletedTask;
+    });
+    engine.WaitingChanged += waiting => { if (waiting) engine.Continue(false); };
+    await engine.RunAsync(data, false, CancellationToken.None);
+    Check(engine.Journal!.Steps["decibel"] == StepState.Skipped);
+    allowInstall = true; engine.RetrySkippedSteps();
+    Check(engine.Journal.Steps["decibel"] == StepState.Pending);
+    await engine.RunAsync(data, true, CancellationToken.None);
+    Check(engine.Journal.Steps["decibel"] == StepState.Completed && calls["decibel"] == 2 && calls["brave"] == 1);
+    Check(store.Load(engine.Journal.Id).StepMessages["decibel"] == "준비 완료");
+});
 AsyncTest("User-confirmed logins advance once and are preserved on retry and recovery", async () =>
 {
     var calls = new Dictionary<string, int>(); var store = Store(Area()); bool fail = true;

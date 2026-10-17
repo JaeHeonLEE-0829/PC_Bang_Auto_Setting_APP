@@ -101,6 +101,8 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
             var full = ReadValue(document);
             if (BrowserDetection.DocumentAddressMatches(text, full)) return full;
         }
+        var documentAddress = BrowserDocumentAddress.Read(window, text);
+        if (documentAddress.Length > 0) return documentAddress;
         if (!reveal) return ""; // Background 2FA checks must never steal focus or touch input fields.
         // Focusing alone can leave Chromium's displayed (scheme-elided) value unchanged.
         // Ctrl+L explicitly reveals the URL; wait for the accessibility value to catch up.
@@ -193,16 +195,17 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
         Focus(field);
         // Recheck origin after focusing the field and before sending any secret.
         if (!On(hosts)) throw new UserActionRequiredException("로그인 주소가 바뀌어 자동 입력을 멈췄습니다.");
-        if (field.TryGetCurrentPattern(ValuePattern.Pattern, out var value) && !((ValuePattern)value).Current.IsReadOnly)
-            ((ValuePattern)value).SetValue(text);
-        else { KeyChord(0x11, 0x41); TypeLiteral(text, field); }
+        // Native typing also emits the input events used by Google's form. A UIA SetValue
+        // can change a displayed value without the page accepting it as entered text.
+        KeyChord(0x11, 0x41);
+        TypeLiteral(text, field);
     }
 
     private AutomationElement? DocumentButton(string pattern)
     {
         foreach (var type in new[] { ControlType.Button, ControlType.Hyperlink })
         {
-            var match = Elements(Root(), type).FirstOrDefault(e => InDocument(e) && e.Current.IsEnabled && Regex.IsMatch(e.Current.Name, pattern, RegexOptions.IgnoreCase));
+            var match = Elements(Root(), type).FirstOrDefault(e => InDocument(e) && e.Current.IsEnabled && Regex.IsMatch(e.Current.Name.Trim(), pattern, RegexOptions.IgnoreCase));
             if (match != null) return match;
         }
         return null;
@@ -222,8 +225,18 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
         bool invoked = false;
         for (int attempt = 0; attempt < 24 && !invoked; attempt++)
         {
-            invoked = await Task.Run(() => On("chromewebstore.google.com") && Address().Contains("/" + id, StringComparison.Ordinal) &&
-                Invoke(DocumentButton("^(Brave에 추가|Chrome에 추가|Add to Brave|Add to Chrome)$")), token);
+            invoked = await Task.Run(() =>
+            {
+                if (!On("chromewebstore.google.com") || !Address().Contains("/" + id, StringComparison.Ordinal)) return false;
+                var add = DocumentButton("^(Brave에 추가|Chrome에 추가|Add to Brave|Add to Chrome)$");
+                if (add == null) return false;
+                // A background UIA Invoke can return without Chrome accepting a store install
+                // gesture. Focus the observed button and send a native button activation once.
+                Focus(add);
+                token.ThrowIfCancellationRequested();
+                Press(0x20);
+                return true;
+            }, token);
             if (!invoked) { if (await ExtensionInstalledAsync(id, token)) return; await Task.Delay(500, token); }
         }
         if (!invoked) throw new UserActionRequiredException("해당 확장 프로그램의 공식 스토어에서 설치 버튼을 확인하지 못했습니다. 직접 설치하거나 Brave 버전과 매장 정책을 확인한 뒤 다시 확인해 주세요.");
@@ -275,7 +288,7 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
             await SubmitLoginFieldAsync(password, credentials.Password, "nid.naver.com", () =>
             {
                 journal.LoginPhases[key] = 2; checkpoint();
-            }, token, "^(로그인|Log in|Sign in)$", user, credentials.UserName);
+            }, token, user, credentials.UserName);
             report?.Invoke("네이버 아이디·비밀번호를 자동 입력하고 로그인을 요청했습니다. 추가 인증이 표시되면 직접 완료해 주세요.");
         }
         if (await VerifyLoginAsync(false, token)) return;
@@ -323,34 +336,22 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
     }
 
     private Task SubmitLoginFieldAsync(AutomationElement field, string text, string host, Action markSubmitted,
-        CancellationToken token, string button = "^(다음|Next)$", AutomationElement? user = null, string? userName = null) => Task.Run(() =>
+        CancellationToken token, AutomationElement? user = null, string? userName = null) => Task.Run(() =>
     {
         if (user != null && userName != null) Fill(user, userName, host);
         Fill(field, text, host);
-        var next = DocumentButton(button);
-        if (next != null && next.TryGetCurrentPattern(InvokePattern.Pattern, out var pattern))
-        {
-            token.ThrowIfCancellationRequested();
-            if (!On(host)) throw new UserActionRequiredException("로그인 주소가 바뀌어 제출을 멈췄습니다.", loginInputPending: true);
-            markSubmitted();
-            ((InvokePattern)pattern).Invoke();
-        }
-        else
-        {
-            // Enter submits the observed login field even when Chromium does not expose
-            // an InvokePattern for the page's Next button. Never send it to another window.
-            Focus(field);
-            if (!On(host) || Native.GetForegroundWindow() != window || !field.Current.HasKeyboardFocus)
-                throw new UserActionRequiredException("로그인 입력란의 포커스를 확인하지 못해 제출을 멈췄습니다.", loginInputPending: true);
-            token.ThrowIfCancellationRequested();
-            markSubmitted();
-            Press(0x0D);
-        }
+        Focus(field);
+        if (!On(host) || Native.GetForegroundWindow() != window || !field.Current.HasKeyboardFocus)
+            throw new UserActionRequiredException("로그인 입력란의 포커스를 확인하지 못해 제출을 멈췄습니다.", loginInputPending: true);
+        token.ThrowIfCancellationRequested();
+        markSubmitted();
+        Press(0x0D);
     }, token);
 
     private AutomationElement? FindInput(bool google, bool password)
     {
-        return new[] { ControlType.Edit, ControlType.ComboBox }.SelectMany(type => Elements(Root(), type))
+        var root = Root();
+        return new[] { ControlType.Edit, ControlType.ComboBox }.SelectMany(type => Elements(root, type))
             .FirstOrDefault(e => InDocument(e) && e.Current.IsEnabled &&
                 (password ? e.Current.IsPassword : BrowserDetection.IsUserInput(google, e.Current.Name,
                     e.Current.AutomationId, e.Current.IsPassword, e.Current.HelpText, e.Current.LabeledBy?.Current.Name ?? "")));
@@ -358,19 +359,26 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
 
     private async Task<AutomationElement?> WaitForInputAsync(bool google, bool password, CancellationToken token)
     {
-        for (int attempt = 0; attempt < 120; attempt++)
+        var elapsed = Stopwatch.StartNew();
+        while (elapsed.Elapsed < TimeSpan.FromSeconds(60))
         {
             token.ThrowIfCancellationRequested();
             try
             {
-                var field = await Task.Run(() => On(google ? "accounts.google.com" : "nid.naver.com") ? FindInput(google, password) : null, token);
-                if (field != null) return field;
-                if (google && !password && await Task.Run(() => On("accounts.google.com") && FindInput(true, true) != null, token)) return null;
-                if (await Task.Run(() => BrowserDetection.IsServiceAddress(google, Address()), token)) return null;
+                var observed = await Task.Run(() =>
+                {
+                    string address = Address();
+                    if (BrowserDetection.IsServiceAddress(google, address)) return (Field: (AutomationElement?)null, Finished: true);
+                    if (!BrowserDetection.IsAuthenticationAddress(google, address)) return (Field: (AutomationElement?)null, Finished: false);
+                    var field = FindInput(google, password);
+                    return (Field: field, Finished: field == null && google && !password && FindInput(true, true) != null);
+                }, token);
+                if (observed.Field != null) return observed.Field;
+                if (observed.Finished) return null;
             }
             catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException)
             { /* Google replaces the form and its labels while advancing to the next screen. */ }
-            if (attempt < 119) await Task.Delay(500, token);
+            if (elapsed.Elapsed < TimeSpan.FromSeconds(60)) await Task.Delay(500, token);
         }
         await Task.Run(() =>
         {

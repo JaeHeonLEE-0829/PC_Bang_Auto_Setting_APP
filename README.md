@@ -1,4 +1,4 @@
-# 피시방 세팅 · PCBang Setup 1.0.4
+# 피시방 세팅 · PCBang Setup 1.0.5
 
 개인용 Windows 앱입니다. Brave, 데시벨 리미터, 오토 치지직, 네이버/Google 로그인, AnyDesk를 준비하고 사용 후 앱이 만든 환경을 정리합니다.
 
@@ -60,6 +60,17 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 1.0.2는 자동 테스트 55개를 통과했습니다. 확장 활성 상태, 로그인 증거 판정, 추가 인증 대기·취소, 비밀번호 수정 후 재시도, 세션 복구, AnyDesk 연결 요청 중복 방지를 검사합니다. 실제 PC방 앱에서 설치된 데시벨 리미터와 오토 치지직이 완료로 넘어가는 것을 확인했습니다. 이어서 기존 수동 확인 상태를 대기로 되돌린 후 치지직·YouTube 로그인을 재검사했고 두 항목 모두 수동 완료 버튼 없이 자동 완료됐습니다. AnyDesk 주소 전달·연결 요청 기록과 앱의 완료 화면도 확인했습니다. 이번 실환경 검사에서는 이미 로그인된 브라우저를 사용했으므로 신규 로그인 자동 입력과 실제 2단계 인증 완료 감지는 검증하지 않았습니다.
 
 최신 Chromium의 확장 활성 상태 형식 참고: https://chromium.googlesource.com/chromium/src/+/refs/heads/main/extensions/browser/extension_prefs.cc
+
+## 1.0.5 전체 주소 읽기와 실제 입력
+
+- 1.0.4의 실환경 Google 화면에서 문서 입력란은 2개 발견했지만 공식 로그인 주소 확인이 실패해 입력하지 못하는 것을 확인했습니다. 입력 전에는 추가 인증 대기로 표시하지 않는 수정은 적용됐지만 실제 자동 입력은 아직 실패했습니다.
+- UIA가 문서 URL 값을 제공하지 않는 Chromium에서는 MSAA 문서 URL을 보조로 읽습니다. 입력란 값은 읽지 않으며, 화면에 표시된 호스트와 일치하는 HTTPS 문서 URL만 허용합니다. HTTP, 유사 호스트, 사용자 정보, 비표준 포트는 계속 거부합니다.
+- 확장의 스토어 추가 버튼을 명시적으로 포커스하고 실제 키로 실행합니다. 계정 입력도 실제 키 입력과 해당 입력란의 Enter 제출로 진행합니다.
+- **미완료 항목 재시도**는 건너뛴 항목도 다시 시도합니다. 완료된 설치와 로그인은 다시 실행하지 않습니다.
+- 단계별 마지막 안내를 서명된 로컬 세션 기록에 남깁니다. 계정 값이나 전체 인증 URL은 기록하지 않습니다.
+- 빌드 경고·오류 0개와 자동 테스트 65/65개를 확인했습니다. 1.0.5의 Google 자동 입력·실제 2단계 인증 완료와 신규 확장 자동 설치는 실제 환경에서 계속 검증해야 합니다.
+
+문서 URL 제공 방식 참고: [Chromium Windows 접근성 구현](https://chromium.googlesource.com/chromium/src/+/refs/heads/main/ui/accessibility/platform/ax_platform_node_win.cc), [Microsoft AccessibleObjectFromWindow](https://learn.microsoft.com/en-us/windows/win32/api/oleacc/nf-oleacc-accessibleobjectfromwindow).
 
 ## 1.0.4 신규 확장 권한 창 대기
 

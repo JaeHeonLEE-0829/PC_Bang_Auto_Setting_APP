@@ -88,6 +88,14 @@ public sealed class SetupCoordinator
 
     public bool ConfirmLogin() => WaitingStepId is "naver" or "google" && continuation?.TrySetResult(Continuation.ConfirmLogin) == true;
 
+    public void RetrySkippedSteps()
+    {
+        if (Journal == null || Journal.Cleaned) return;
+        if (continuation != null) throw new SetupException("진행 중인 세팅을 중단한 뒤 건너뛴 항목을 다시 시도해 주세요.");
+        foreach (var id in Journal.Steps.Where(step => step.Value == StepState.Skipped).Select(step => step.Key).ToArray())
+            Update(id, StepState.Pending, "건너뛴 항목을 다시 시도합니다.");
+    }
+
     public void ResumeSession(string id)
     {
         if (Journal is { Cleaned: false } || continuation != null) throw new SetupException("이미 진행 중인 세션이 있습니다.");
@@ -166,7 +174,7 @@ public sealed class SetupCoordinator
 
     private void Update(string id, StepState state, string message)
     {
-        Journal!.Steps[id] = state; store.Save(Journal);
+        Journal!.Steps[id] = state; Journal.StepMessages[id] = message; store.Save(Journal);
         Updated?.Invoke(new StepUpdate(id, state, message));
     }
 

@@ -42,6 +42,7 @@ public sealed class SessionJournal
     public bool AnyDeskSnapshotTaken { get; set; }
     public List<TrackedProcess> Processes { get; set; } = [];
     public Dictionary<string, StepState> Steps { get; set; } = [];
+    public Dictionary<string, string> StepMessages { get; set; } = [];
     public Dictionary<string, int> LoginPhases { get; set; } = [];
     public bool AnyDeskConnectionRequested { get; set; }
 }
