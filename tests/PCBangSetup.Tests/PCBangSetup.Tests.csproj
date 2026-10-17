@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework><UseWPF>true</UseWPF><OutputType>Exe</OutputType>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier><SelfContained>true</SelfContained><PublishSingleFile>false</PublishSingleFile>
+  </PropertyGroup>
+  <ItemGroup><ProjectReference Include="..\..\src\PCBangSetup.App\PCBangSetup.App.csproj" /></ItemGroup>
+</Project>

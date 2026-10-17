@@ -1,0 +1,17 @@
+.tools/
+**/bin/
+**/obj/
+artifacts/
+.vs/
+*.pcvault
+*.pcvault.*
+*.bak
+.env
+.env.*
+*.pfx
+*.p12
+*.log
+Sessions/
+Profile/
+*.user
+TestResults/

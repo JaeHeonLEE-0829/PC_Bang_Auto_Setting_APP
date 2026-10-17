@@ -1,0 +1,7 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/PCBangSetup.Core/PCBangSetup.Core.csproj" />
+    <Project Path="src/PCBangSetup.App/PCBangSetup.App.csproj" />
+  </Folder>
+  <Folder Name="/tests/"><Project Path="tests/PCBangSetup.Tests/PCBangSetup.Tests.csproj" /></Folder>
+</Solution>

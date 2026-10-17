@@ -1,0 +1,73 @@
+using System.Text.Json.Serialization;
+
+namespace PCBangSetup.Core;
+
+public sealed record Credentials(string UserName = "", string Password = "")
+{
+    [JsonIgnore] public bool IsConfigured => !string.IsNullOrWhiteSpace(UserName) && Password.Length > 0;
+    // Never allow a credential's generated record formatter to expose a password.
+    public override string ToString() => "[계정 정보]";
+}
+
+public sealed record VaultData
+{
+    public string Name { get; init; } = "나의 피시방 세팅";
+    public Credentials Naver { get; init; } = new();
+    public Credentials Google { get; init; } = new();
+    public string AnyDeskAddress { get; init; } = AnyDeskTarget.DefaultAddress;
+    public override string ToString() => "[잠금 해제된 보관함]";
+}
+
+public enum StepState { Pending, Running, WaitingForUser, Completed, Skipped, Failed, Cancelled, UserConfirmed }
+public sealed record StepUpdate(string Id, StepState State, string Message);
+public sealed class UserActionRequiredException(string message) : Exception(message);
+public sealed class SetupException(string message) : Exception(message);
+
+public sealed record TrackedProcess(int Id, long StartedUtcTicks, string Executable);
+
+public sealed class SessionJournal
+{
+    public int Version { get; set; } = 1;
+    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+    public DateTime CreatedUtc { get; set; } = DateTime.UtcNow;
+    public bool Cleaned { get; set; }
+    public string? BraveExecutable { get; set; }
+    public bool OwnsBraveInstallation { get; set; }
+    public string? BraveInstalledHash { get; set; }
+    public bool AnyDeskConfigWasAbsent { get; set; }
+    public bool AnyDeskConfigRecorded { get; set; }
+    public bool AnyDeskSnapshotTaken { get; set; }
+    public List<TrackedProcess> Processes { get; set; } = [];
+    public Dictionary<string, StepState> Steps { get; set; } = [];
+    public Dictionary<string, int> LoginPhases { get; set; } = [];
+    public bool AnyDeskConnectionRequested { get; set; }
+}
+
+public static class AnyDeskTarget
+{
+    public const string DefaultAddress = "1179436160";
+    public static string Normalize(string address)
+    {
+        if (address is null || address.Any(char.IsControl)) throw new InvalidDataException("AnyDesk 주소에는 숫자와 공백만 입력해 주세요.");
+        var compact = address.Replace(" ", "", StringComparison.Ordinal);
+        if (compact.Length == 0) return "";
+        if (compact.Length is < 6 or > 12 || compact.Any(c => c is < '0' or > '9'))
+            throw new InvalidDataException("AnyDesk 주소는 6~12자리 숫자로 입력해 주세요. 비워두면 연결 요청을 건너뜁니다.");
+        return compact;
+    }
+}
+
+public static class SetupCatalog
+{
+    public const string DecibelId = "jhdflfacjalpcajleapijmclnbilnjlh";
+    public const string ChzzkId = "allhnmkjihlbpgmlkckolpfbnmphbplh";
+    public static readonly (string Id, string Name, string Description)[] Steps =
+    [
+        ("brave", "Brave 브라우저", "기존 설치 확인 · 전용 프로필 준비"),
+        ("decibel", "데시벨 리미터", "브라우저 탭의 갑작스러운 큰 소리 제한"),
+        ("autochzzk", "오토 치지직", "공식 Chrome 웹 스토어 확장 설치"),
+        ("naver", "치지직 로그인", "네이버 로그인 · 추가 인증 시 대기"),
+        ("google", "YouTube 로그인", "Google 로그인 · 추가 인증 시 대기"),
+        ("anydesk", "AnyDesk", "집 PC 주소 자동 전달 · 연결 요청")
+    ];
+}

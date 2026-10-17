@@ -1,0 +1,329 @@
+using System.Diagnostics;
+using System.Security.Cryptography;
+using PCBangSetup.Core;
+
+namespace PCBangSetup.App.Services;
+
+public sealed class SetupCoordinator
+{
+    private readonly JournalStore store;
+    private readonly OfficialDownloads downloads = new();
+    private readonly AnyDeskState anyDesk;
+    private BrowserAutomation? browser;
+    private enum Continuation { Retry, Skip, ConfirmLogin, LoginDetected }
+    private TaskCompletionSource<Continuation>? continuation;
+    public string? WaitingStepId { get; private set; }
+    private readonly Func<string, VaultData, bool, CancellationToken, Task>? stepRunner;
+    private readonly Func<string, CancellationToken, Task<bool>>? loginProbe;
+    public SessionJournal? Journal { get; private set; }
+    public event Action<StepUpdate>? Updated;
+    public event Action<string>? Logged;
+    public event Action<bool>? WaitingChanged;
+
+    public SetupCoordinator(JournalStore store, Func<string, VaultData, bool, CancellationToken, Task>? stepRunner = null,
+        Func<string, CancellationToken, Task<bool>>? loginProbe = null)
+    { this.store = store; this.stepRunner = stepRunner; this.loginProbe = loginProbe; anyDesk = new AnyDeskState(store); }
+
+    public async Task RunAsync(VaultData vault, bool onlyFailed, CancellationToken token)
+    {
+        if (Journal == null || Journal.Cleaned)
+        {
+            Journal = new SessionJournal(); store.Save(Journal);
+            browser = new BrowserAutomation(Journal, store, message => Logged?.Invoke(message));
+        }
+        foreach (var step in SetupCatalog.Steps)
+        {
+            if (onlyFailed && Journal.Steps.GetValueOrDefault(step.Id) is StepState.Completed or StepState.UserConfirmed or StepState.Skipped) continue;
+            if (token.IsCancellationRequested) break;
+            if (step.Id is not "brave" and not "anydesk" && Journal.Steps.GetValueOrDefault("brave") != StepState.Completed)
+            { Update(step.Id, StepState.Failed, "Brave 준비 후 다시 시도해 주세요."); continue; }
+            try
+            {
+                while (true)
+                {
+                    bool resume = Journal.Steps.GetValueOrDefault(step.Id) == StepState.WaitingForUser;
+                    Update(step.Id, StepState.Running, resume ? "완료 여부를 다시 확인하고 있습니다." : "준비하고 있습니다.");
+                    try
+                    {
+                        await RunStepAsync(step.Id, vault, resume, token);
+                        break;
+                    }
+                    catch (UserActionRequiredException ex)
+                    {
+                        continuation = new TaskCompletionSource<Continuation>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        WaitingStepId = step.Id;
+                        Update(step.Id, StepState.WaitingForUser, ex.Message);
+                        WaitingChanged?.Invoke(true);
+                        Continuation choice;
+                        using var monitorStop = CancellationTokenSource.CreateLinkedTokenSource(token);
+                        var monitor = !continuation.Task.IsCompleted && (step.Id is "naver" or "google") && (stepRunner == null || loginProbe != null)
+                            ? MonitorLoginAsync(step.Id, continuation, monitorStop.Token) : Task.CompletedTask;
+                        try { choice = await continuation.Task.WaitAsync(token); }
+                        finally
+                        {
+                            monitorStop.Cancel();
+                            try { await monitor; } catch (OperationCanceledException) { }
+                            continuation = null; WaitingStepId = null; WaitingChanged?.Invoke(false);
+                        }
+                        token.ThrowIfCancellationRequested();
+                        if (choice == Continuation.Skip) { Update(step.Id, StepState.Skipped, "사용자가 이 단계를 건너뛰었습니다."); break; }
+                        if (choice == Continuation.ConfirmLogin)
+                        { Update(step.Id, StepState.UserConfirmed, "사용자가 전용 Brave에서 로그인 완료를 직접 확인했습니다."); break; }
+                        if (choice == Continuation.LoginDetected)
+                        { Update(step.Id, StepState.Completed, "로그인·추가 인증 완료를 자동으로 확인했습니다."); break; }
+                    }
+                }
+                if (Journal.Steps.GetValueOrDefault(step.Id) == StepState.Running) Update(step.Id, StepState.Completed, "준비 완료");
+            }
+            catch (OperationCanceledException) { Update(step.Id, StepState.Cancelled, "중단했습니다. 해제 및 정리로 임시 환경을 제거할 수 있습니다."); break; }
+            catch (Exception ex)
+            {
+                Update(step.Id, StepState.Failed, SafeMessage(ex));
+            }
+        }
+        Logged?.Invoke("세팅 처리가 끝났습니다. 각 항목의 완료·건너뜀·실패 상태를 확인해 주세요.");
+    }
+
+    public void Continue(bool retry) => continuation?.TrySetResult(retry ? Continuation.Retry : Continuation.Skip);
+
+    public bool ConfirmLogin() => WaitingStepId is "naver" or "google" && continuation?.TrySetResult(Continuation.ConfirmLogin) == true;
+
+    public void ResumeSession(string id)
+    {
+        if (Journal is { Cleaned: false } || continuation != null) throw new SetupException("이미 진행 중인 세션이 있습니다.");
+        var recovered = store.Load(id);
+        if (recovered.Cleaned) throw new SetupException("이미 정리한 세션은 이어갈 수 없습니다.");
+        Journal = recovered;
+        browser = new BrowserAutomation(recovered, store, message => Logged?.Invoke(message));
+        foreach (var step in SetupCatalog.Steps)
+        {
+            var state = recovered.Steps.GetValueOrDefault(step.Id);
+            if (state is StepState.Running or StepState.WaitingForUser or StepState.Cancelled) state = StepState.Pending;
+            // Browser sessions may expire between app launches. Recheck their current state while
+            // preserving the submission phase, so recovery never resubmits a password for 2FA.
+            if ((step.Id is "naver" or "google") && (state is StepState.Completed or StepState.UserConfirmed)) state = StepState.Pending;
+            if (step.Id == "anydesk" && !recovered.AnyDeskConnectionRequested) state = StepState.Pending;
+            Update(step.Id, state, state is StepState.Completed or StepState.UserConfirmed ? "이전 세션에서 완료했습니다." : "이전 세션을 이어서 확인합니다.");
+        }
+        Logged?.Invoke("이전 전용 브라우저와 설치 상태를 이어갑니다.");
+    }
+
+    private async Task MonitorLoginAsync(string id, TaskCompletionSource<Continuation> pending, CancellationToken token)
+    {
+        bool confirmed = await AuthenticationWaiter.WaitAsync(async probeToken =>
+        {
+            try
+            {
+                return loginProbe != null ? await loginProbe(id, probeToken)
+                    : await browser!.VerifyLoginAsync(id == "google", probeToken, allowFocus: false);
+            }
+            catch (Exception ex) when (ex is UserActionRequiredException or SetupException or System.Runtime.InteropServices.COMException or InvalidOperationException)
+            { return false; }
+        }, AuthenticationWaiter.AutomaticWindow, TimeSpan.FromSeconds(2), token);
+        if (confirmed) pending.TrySetResult(Continuation.LoginDetected);
+        else if (!token.IsCancellationRequested && WaitingStepId == id)
+            Update(id, StepState.WaitingForUser, "10분 동안 자동 확인했습니다. 인증을 계속 완료한 뒤 ‘다시 확인’을 누를 수 있습니다. 비밀번호 수정도 가능합니다.");
+    }
+
+    public void UpdateVault(VaultData previous, VaultData updated)
+    {
+        if (Journal == null || Journal.Cleaned) return;
+        if (continuation != null) throw new SetupException("세팅을 중단한 뒤 비밀번호를 수정해 주세요.");
+        if (previous.Naver.UserName != updated.Naver.UserName || previous.Google.UserName != updated.Google.UserName)
+            throw new SetupException("다른 아이디로 로그인하려면 새 보관함과 새 세션을 사용해 주세요.");
+        foreach (var (id, before, after) in new[] { ("naver", previous.Naver, updated.Naver), ("google", previous.Google, updated.Google) })
+        {
+            if (before == after) continue;
+            Journal.LoginPhases.Remove(id);
+            Update(id, StepState.Pending, "비밀번호를 수정했습니다. 변경·실패 항목 재시도로 다시 로그인할 수 있습니다.");
+        }
+        if (AnyDeskTarget.Normalize(previous.AnyDeskAddress) != AnyDeskTarget.Normalize(updated.AnyDeskAddress))
+        {
+            Journal.AnyDeskConnectionRequested = false;
+            Update("anydesk", StepState.Pending, "집 PC 주소를 수정했습니다. 다시 시도하면 새 주소로 연결을 요청합니다.");
+        }
+        store.Save(Journal);
+    }
+
+    private async Task RunStepAsync(string id, VaultData vault, bool resume, CancellationToken token)
+    {
+        if (stepRunner != null) { await stepRunner(id, vault, resume, token); return; }
+        switch (id)
+        {
+            case "brave": await PrepareBraveAsync(token); break;
+            case "decibel": await browser!.InstallExtensionAsync(SetupCatalog.DecibelId, resume, token); break;
+            case "autochzzk": await browser!.InstallExtensionAsync(SetupCatalog.ChzzkId, resume, token); break;
+            case "naver":
+            case "google":
+                var credentials = id == "google" ? vault.Google : vault.Naver;
+                if (!credentials.IsConfigured) { Update(id, StepState.Skipped, "보관함에 계정이 등록되지 않았습니다."); break; }
+                await browser!.LoginAsync(id == "google", credentials, () => store.Save(Journal!), token); break;
+            case "anydesk": await PrepareAnyDeskAsync(vault.AnyDeskAddress, token); break;
+        }
+    }
+
+    private void Update(string id, StepState state, string message)
+    {
+        Journal!.Steps[id] = state; store.Save(Journal);
+        Updated?.Invoke(new StepUpdate(id, state, message));
+    }
+
+    private async Task PrepareBraveAsync(CancellationToken token)
+    {
+        var j = Journal!;
+        var workFolder = store.SessionPath(j);
+        var disk = new DriveInfo(Path.GetPathRoot(workFolder)!);
+        if (disk.AvailableFreeSpace < 1536L * 1024 * 1024)
+            throw new SetupException("작업 드라이브에 1.5 GB 이상의 여유 공간이 필요합니다.");
+        var writeTest = PathSafety.Child(workFolder, "write-check.tmp");
+        await File.WriteAllTextAsync(writeTest, "", token); File.Delete(writeTest);
+        string? existing = ProcessTools.FindBrave();
+        if (existing == null)
+        {
+            // A previous uninstall can leave User Data/Installer folders. Repair the official binary
+            // without claiming ownership of pre-existing data or deleting it on cleanup.
+            bool existingData = Directory.Exists(ProcessTools.BraveUserRoot);
+            string installer = await downloads.BraveAsync(Path.Combine(store.SessionPath(j), "Downloads"),
+                m => Updated?.Invoke(new StepUpdate("brave", StepState.Running, m)), token);
+            j.OwnsBraveInstallation = j.OwnsBraveInstallation || !existingData; store.Save(j);
+            Logged?.Invoke(existingData
+                ? "기존 Brave 데이터를 보존하며 실행 파일을 복구합니다. 기존 데이터가 있던 설치는 정리 시 제거하지 않습니다."
+                : "Brave를 현재 Windows 사용자 범위에 설치합니다. 설치가 끝날 때까지 잠시 기다려 주세요.");
+            using var process = ProcessTools.Start(installer);
+            j.Processes.Add(ProcessTools.Track(process)); store.Save(j);
+            // Do not interrupt a live installer mid-write. Cancellation is applied after it exits.
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+            await process.WaitForExitAsync(timeout.Token);
+            existing = ProcessTools.FindBrave();
+            if (existing == null) throw new SetupException("Brave 설치를 확인하지 못했습니다. 매장 설치 권한 또는 보안 정책을 확인해 주세요.");
+            var expected = Path.Combine(ProcessTools.BraveUserRoot, "Application", "brave.exe");
+            if (!existing.Equals(expected, StringComparison.OrdinalIgnoreCase))
+            { j.OwnsBraveInstallation = false; store.Save(j); }
+            else
+            {
+                using var stream = File.OpenRead(existing);
+                j.BraveInstalledHash = Convert.ToHexString(await SHA256.HashDataAsync(stream));
+            }
+        }
+        WindowsSecurity.VerifyPublisher(existing, true);
+        j.BraveExecutable = existing; store.Save(j);
+        token.ThrowIfCancellationRequested();
+        browser ??= new BrowserAutomation(j, store, message => Logged?.Invoke(message));
+        await browser.StartAsync(token);
+    }
+
+    private async Task PrepareAnyDeskAsync(string address, CancellationToken token)
+    {
+        if (AnyDeskState.IsRunning())
+        {
+            Logged?.Invoke("실행 중인 AnyDesk를 그대로 사용합니다. 해당 프로세스는 해제 시 종료하지 않습니다.");
+            if (AnyDeskTarget.Normalize(address).Length > 0 && !Journal!.AnyDeskConnectionRequested)
+            {
+                var running = ProcessTools.FindRunningAnyDesk() ?? ProcessTools.FindAnyDesk()
+                    ?? throw new SetupException("실행 중인 AnyDesk의 파일 위치를 확인하지 못했습니다.");
+                WindowsSecurity.VerifyPublisher(running, false);
+                RequestAnyDesk(running, address);
+            }
+            return;
+        }
+        var j = Journal!;
+        var executable = ProcessTools.FindAnyDesk() ?? await downloads.AnyDeskAsync(Path.Combine(store.SessionPath(j), "Downloads"),
+            m => Updated?.Invoke(new StepUpdate("anydesk", StepState.Running, m)), token);
+        WindowsSecurity.VerifyPublisher(executable, false);
+        anyDesk.Capture(j);
+        using var process = ProcessTools.Start(executable);
+        j.Processes.Add(ProcessTools.Track(process)); store.Save(j);
+        await Task.Delay(2000, token);
+        if (process.HasExited && !AnyDeskState.IsRunning()) throw new SetupException("AnyDesk 실행을 확인하지 못했습니다. 매장 실행 정책을 확인해 주세요.");
+        RequestAnyDesk(executable, address);
+    }
+
+    private void RequestAnyDesk(string executable, string address)
+    {
+        if (AnyDeskSessionRequest.LaunchOnce(Journal!, address, arguments =>
+        {
+            using var request = ProcessTools.Start(executable, arguments);
+        }, () => store.Save(Journal!)))
+            Logged?.Invoke("집 PC AnyDesk 주소 " + AnyDeskTarget.Normalize(address) + "로 연결을 요청했습니다. 필요한 비밀번호·승인은 AnyDesk에서 직접 완료해 주세요.");
+    }
+
+    public async Task<List<string>> CleanupAsync(IEnumerable<SessionJournal> sessions)
+    {
+        var errors = new List<string>();
+        foreach (var session in sessions)
+        {
+            var localErrors = new List<string>();
+            var root = store.SessionPath(session);
+            foreach (var orphan in ProcessTools.FindSessionProcesses(Path.Combine(root, "Profile"), Path.Combine(root, "Downloads", "AnyDesk.exe")))
+                if (!session.Processes.Any(p => p.Id == orphan.Id && p.StartedUtcTicks == orphan.StartedUtcTicks)) session.Processes.Add(orphan);
+            foreach (var tracked in session.Processes.AsEnumerable().Reverse())
+            {
+                try { await ProcessTools.StopOwnedAsync(tracked); }
+                catch (Exception ex) { localErrors.Add("프로그램 종료: " + SafeMessage(ex)); }
+            }
+            try { anyDesk.Restore(session); }
+            catch (Exception ex) { localErrors.Add("AnyDesk 설정 복구: " + SafeMessage(ex)); }
+            try { await RemoveOwnedBraveAsync(session); }
+            catch (Exception ex) { localErrors.Add("Brave 제거: " + SafeMessage(ex)); }
+            foreach (var relative in new[] { "Profile", "Downloads" })
+            {
+                try { PathSafety.DeleteTree(root, relative); }
+                catch (Exception ex) { localErrors.Add(relative + " 정리: " + SafeMessage(ex)); }
+            }
+            if (localErrors.Count == 0)
+            {
+                var unusedSnapshot = PathSafety.Child(root, "anydesk.snapshot");
+                if (File.Exists(unusedSnapshot)) File.Delete(unusedSnapshot);
+                session.Cleaned = true; store.Save(session);
+                if (Journal?.Id == session.Id) { Journal = null; browser = null; }
+                Logged?.Invoke("전용 프로필과 임시 환경을 정리했습니다. 원본 보관함과 일반 다운로드 파일은 보존했습니다.");
+            }
+            else
+            {
+                store.Save(session);
+                localErrors.Add("남은 작업 폴더: " + root);
+                errors.AddRange(localErrors);
+            }
+        }
+        return errors;
+    }
+
+    private async Task RemoveOwnedBraveAsync(SessionJournal session)
+    {
+        if (!session.OwnsBraveInstallation) return;
+        var root = ProcessTools.BraveUserRoot;
+        string exe = PathSafety.Child(root, "Application\\brave.exe");
+        if (!File.Exists(exe)) { session.OwnsBraveInstallation = false; store.Save(session); return; }
+        var installers = Directory.EnumerateFiles(PathSafety.Child(root, "Application"), "setup.exe", SearchOption.AllDirectories)
+            .Where(p => Path.GetFileName(Path.GetDirectoryName(p)) == "Installer").OrderByDescending(p => p, StringComparer.Ordinal).ToArray();
+        if (installers.Length == 0) throw new SetupException("공식 제거 프로그램을 찾지 못했습니다. Windows 앱 설정에서 Brave를 제거해 주세요.");
+        var uninstaller = PathSafety.Child(root, Path.GetRelativePath(root, installers[0]));
+        WindowsSecurity.VerifyPublisher(uninstaller, true);
+        using var process = ProcessTools.Start(uninstaller, "--uninstall", "--force-uninstall");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        await process.WaitForExitAsync(timeout.Token);
+        if (File.Exists(exe)) throw new SetupException("Brave 제거가 완료되지 않았습니다. 남은 제거 안내를 확인한 뒤 정리를 재시도해 주세요.");
+        session.OwnsBraveInstallation = false; store.Save(session);
+    }
+
+    public async Task<string> ProbeAsync(CancellationToken token)
+    {
+        Journal = new SessionJournal(); store.Save(Journal);
+        Journal.BraveExecutable = ProcessTools.FindBrave() ?? throw new SetupException("점검할 기존 Brave가 없습니다.");
+        store.Save(Journal);
+        browser = new BrowserAutomation(Journal, store, message => Logged?.Invoke(message));
+        await browser.StartAsync(token);
+        return await browser.DiagnosticAsync(token);
+    }
+
+    public static string SafeMessage(Exception ex) => ex switch
+    {
+        SetupException or UserActionRequiredException => ex.Message,
+        OperationCanceledException => "시간이 초과되었거나 작업이 중단되었습니다.",
+        System.Net.Http.HttpRequestException => "공식 서버에 연결하지 못했습니다. 인터넷 연결을 확인하고 다시 시도해 주세요.",
+        UnauthorizedAccessException => "파일 접근 또는 실행이 차단되었습니다. 매장 정책과 파일 권한을 확인해 주세요.",
+        IOException => "파일이 사용 중이거나 저장 공간이 부족합니다. 관련 프로그램을 닫고 다시 시도해 주세요.",
+        System.Windows.Automation.ElementNotAvailableException => "화면이 바뀌었습니다. 전용 Brave에서 작업을 완료한 뒤 다시 확인해 주세요.",
+        _ => "자동 처리를 완료하지 못했습니다. 해당 프로그램의 화면을 확인한 뒤 다시 시도해 주세요."
+    };
+}

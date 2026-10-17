@@ -1,0 +1,116 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using PCBangSetup.Core;
+
+namespace PCBangSetup.App.Services;
+
+public static class ProcessTools
+{
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr CommandLineToArgvW(string commandLine, out int count);
+    [DllImport("kernel32.dll")] private static extern IntPtr LocalFree(IntPtr memory);
+
+    public static List<TrackedProcess> FindSessionProcesses(string profile, string portableAnyDesk)
+    {
+        var result = new List<TrackedProcess>();
+        object? locator = null, service = null, items = null;
+        try
+        {
+            locator = Activator.CreateInstance(Type.GetTypeFromProgID("WbemScripting.SWbemLocator")!);
+            service = ((dynamic)locator!).ConnectServer(".", "root\\cimv2");
+            items = ((dynamic)service).ExecQuery("SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name='brave.exe' OR Name='AnyDesk.exe'");
+            foreach (dynamic item in (dynamic)items)
+            {
+                try
+                {
+                    string? command = item.CommandLine;
+                    if (command == null) continue;
+                    var pointer = CommandLineToArgvW(command, out int count);
+                    if (pointer == IntPtr.Zero) continue;
+                    bool matches = false;
+                    try
+                    {
+                        for (int i = 0; i < count; i++)
+                        {
+                            string argument = Marshal.PtrToStringUni(Marshal.ReadIntPtr(pointer, i * IntPtr.Size)) ?? "";
+                            if (argument.Equals("--user-data-dir=" + profile, StringComparison.OrdinalIgnoreCase) ||
+                                (i == 0 && argument.Equals(portableAnyDesk, StringComparison.OrdinalIgnoreCase))) matches = true;
+                        }
+                    }
+                    finally { LocalFree(pointer); }
+                    if (matches)
+                    {
+                        using var process = Process.GetProcessById((int)(uint)item.ProcessId);
+                        result.Add(Track(process));
+                    }
+                }
+                catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or ArgumentException) { }
+                finally { Marshal.FinalReleaseComObject(item); }
+            }
+        }
+        catch (Exception ex) when (ex is COMException or System.Runtime.InteropServices.ExternalException or Microsoft.CSharp.RuntimeBinder.RuntimeBinderException or NullReferenceException or ArgumentException)
+        { /* Recorded PID + start time remains the primary recovery method on PCs without WMI. */ }
+        finally
+        {
+            foreach (var obj in new[] { items, service, locator }) if (obj != null && Marshal.IsComObject(obj)) Marshal.FinalReleaseComObject(obj);
+        }
+        return result;
+    }
+    public static string BraveUserRoot => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BraveSoftware", "Brave-Browser");
+    public static string? FindBrave() => new[]
+    {
+        Path.Combine(BraveUserRoot, "Application", "brave.exe"),
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "BraveSoftware", "Brave-Browser", "Application", "brave.exe")
+    }.FirstOrDefault(File.Exists);
+
+    public static string? FindAnyDesk() => new[]
+    {
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "AnyDesk", "AnyDesk.exe"),
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "AnyDesk", "AnyDesk.exe"),
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "AnyDesk", "AnyDesk.exe")
+    }.FirstOrDefault(File.Exists);
+
+    public static string? FindRunningAnyDesk()
+    {
+        var processes = Process.GetProcessesByName("AnyDesk");
+        try
+        {
+            foreach (var process in processes)
+                try { if (process.MainWindowHandle != IntPtr.Zero && process.MainModule?.FileName is { } path) return path; }
+                catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException) { }
+            return null;
+        }
+        finally { foreach (var process in processes) process.Dispose(); }
+    }
+
+    public static Process Start(string exe, params string[] args)
+    {
+        var info = new ProcessStartInfo(exe) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(exe)! };
+        foreach (var arg in args) info.ArgumentList.Add(arg);
+        return Process.Start(info) ?? throw new SetupException("프로그램을 시작하지 못했습니다. 매장 실행 정책을 확인해 주세요.");
+    }
+
+    public static TrackedProcess Track(Process process) => new(process.Id, process.StartTime.ToUniversalTime().Ticks, process.MainModule!.FileName!);
+
+    public static Process? Match(TrackedProcess tracked)
+    {
+        try
+        {
+            var process = Process.GetProcessById(tracked.Id);
+            if (process.HasExited || process.StartTime.ToUniversalTime().Ticks != tracked.StartedUtcTicks ||
+                !string.Equals(process.MainModule?.FileName, tracked.Executable, StringComparison.OrdinalIgnoreCase)) { process.Dispose(); return null; }
+            return process;
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) { return null; }
+    }
+
+    public static async Task StopOwnedAsync(TrackedProcess tracked)
+    {
+        using var process = Match(tracked);
+        if (process == null) return;
+        process.CloseMainWindow();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        try { await process.WaitForExitAsync(timeout.Token); }
+        catch (OperationCanceledException) { if (!process.HasExited) { process.Kill(true); await process.WaitForExitAsync(); } }
+    }
+}

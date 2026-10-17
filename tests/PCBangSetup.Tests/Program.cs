@@ -1,0 +1,494 @@
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json.Nodes;
+using PCBangSetup.App.Services;
+using PCBangSetup.Core;
+
+if (args.Length == 2 && args[0] == "--check-extension-profile")
+{
+    foreach (var (name, id) in new[] { ("Decibel Limiter", SetupCatalog.DecibelId), ("Auto CHZZK", SetupCatalog.ChzzkId) })
+        Console.WriteLine(name + ": " + BrowserDetection.ReadExtension(args[1], id));
+    return 0;
+}
+
+if (args.Length == 1 && args[0] == "--verify-installed-signatures")
+{
+    foreach (var (name, path, brave) in new[] { ("Brave", ProcessTools.FindBrave(), true), ("AnyDesk", ProcessTools.FindAnyDesk(), false) })
+    {
+        if (path == null) { Console.WriteLine(name + ": not installed"); continue; }
+        try { WindowsSecurity.VerifyPublisher(path, brave); Console.WriteLine(name + ": official publisher signature verified"); }
+        catch (Exception ex) { Console.WriteLine(name + ": " + SetupCoordinator.SafeMessage(ex)); return 1; }
+    }
+    return 0;
+}
+
+var tests = new List<(string Name, Func<Task> Run)>();
+void Test(string name, Action run) => tests.Add((name, () => { run(); return Task.CompletedTask; }));
+void AsyncTest(string name, Func<Task> run) => tests.Add((name, run));
+void Check(bool result, string message = "Assertion failed") { if (!result) throw new Exception(message); }
+void Throws<T>(Action action) where T : Exception
+{
+    try { action(); } catch (T) { return; }
+    throw new Exception("Expected " + typeof(T).Name);
+}
+var testRoot = Path.Combine(Path.GetTempPath(), "PCBangSetup-tests-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(testRoot);
+string Area() { var path = PathSafety.Child(testRoot, Guid.NewGuid().ToString("N")); Directory.CreateDirectory(path); return path; }
+JournalStore Store(string area) => new(Path.Combine(area, "Sessions"), RandomNumberGenerator.GetBytes(32));
+const string password = "테스트용-보관함-암호-1234";
+var data = new VaultData { Name = "테스트 세팅", Naver = new Credentials("naver-test", "Naver-secret-123"), Google = new Credentials("test@example.test", "Google-secret-456") };
+var vault = new VaultService();
+var encrypted = vault.Encrypt(data, password);
+
+Test("Vault round trip preserves Unicode credentials", () => Check(vault.Decrypt(encrypted, password) == data));
+Test("Existing vault payloads use the requested default AnyDesk address", () =>
+{
+    var legacy = System.Text.Json.JsonSerializer.Deserialize<VaultData>("{\"Name\":\"legacy\",\"Naver\":{},\"Google\":{}}")!;
+    Check(legacy.AnyDeskAddress == "1179436160");
+    Check(vault.Decrypt(encrypted, password).AnyDeskAddress == AnyDeskTarget.DefaultAddress);
+    Check(!Encoding.UTF8.GetString(encrypted).Contains(AnyDeskTarget.DefaultAddress));
+});
+Test("AnyDesk targets normalize spaces and reject command arguments and controls", () =>
+{
+    Check(AnyDeskTarget.Normalize("1 179 436 160") == "1179436160");
+    Check(AnyDeskTarget.Normalize("  ") == "");
+    foreach (var value in new[] { "--settings:security", "1179436160 --with-password", "1179436160\n", "１２３４５６７８９", "123", "1234567890123" })
+        Throws<InvalidDataException>(() => AnyDeskTarget.Normalize(value));
+    Throws<InvalidDataException>(() => vault.Encrypt(data with { AnyDeskAddress = "123\n456" }, password));
+});
+Test("AnyDesk connection requests launch once across retry and journal recovery", () =>
+{
+    var store = Store(Area()); var journal = new SessionJournal(); store.Save(journal); var requests = new List<string[]>();
+    Check(AnyDeskSessionRequest.LaunchOnce(journal, "1 179 436 160", args => requests.Add(args), () => store.Save(journal)));
+    Check(!AnyDeskSessionRequest.LaunchOnce(journal, "1179436160", args => requests.Add(args), () => store.Save(journal)));
+    var recovered = store.Load(journal.Id);
+    Check(!AnyDeskSessionRequest.LaunchOnce(recovered, "1179436160", args => requests.Add(args), () => store.Save(recovered)));
+    Check(requests.Count == 1 && requests[0].SequenceEqual(new[] { "1179436160" }));
+});
+Test("A failed AnyDesk launch remains retryable and an empty target does nothing", () =>
+{
+    var store = Store(Area()); var journal = new SessionJournal(); store.Save(journal); int launches = 0;
+    Check(!AnyDeskSessionRequest.LaunchOnce(journal, "", _ => launches++, () => store.Save(journal)));
+    Throws<InvalidOperationException>(() => AnyDeskSessionRequest.LaunchOnce(journal, "1179436160", _ => throw new InvalidOperationException(), () => store.Save(journal)));
+    Check(!journal.AnyDeskConnectionRequested && !store.Load(journal.Id).AnyDeskConnectionRequested && launches == 0);
+    Check(AnyDeskSessionRequest.LaunchOnce(journal, "1179436160", _ => launches++, () => store.Save(journal)) && launches == 1);
+});
+Test("Vault output contains neither IDs nor passwords", () =>
+{
+    string text = Encoding.UTF8.GetString(encrypted);
+    Check(!text.Contains(data.Google.UserName) && !text.Contains(data.Google.Password) && !text.Contains(data.Naver.Password));
+});
+Test("Vault uses a fresh salt and nonce on each export", () => Check(!encrypted.SequenceEqual(vault.Encrypt(data, password))));
+Test("Wrong vault password fails closed", () => Throws<InvalidDataException>(() => vault.Decrypt(encrypted, "wrong-password")));
+Test("Ciphertext tampering fails authentication", () =>
+{
+    var node = JsonNode.Parse(encrypted)!; var cipher = Convert.FromBase64String((string)node["Ciphertext"]!); cipher[0] ^= 1;
+    node["Ciphertext"] = Convert.ToBase64String(cipher); Throws<InvalidDataException>(() => vault.Decrypt(Encoding.UTF8.GetBytes(node.ToJsonString()), password));
+});
+Test("Vault metadata rejects KDF work-factor downgrade and resource abuse", () =>
+{
+    foreach (int iterations in new[] { 1, int.MaxValue })
+    { var node = JsonNode.Parse(encrypted)!; node["Iterations"] = iterations; Throws<InvalidDataException>(() => vault.Decrypt(Encoding.UTF8.GetBytes(node.ToJsonString()), password)); }
+});
+Test("Truncated, null and oversized vaults are rejected", () =>
+{
+    Throws<InvalidDataException>(() => vault.Decrypt(encrypted.AsSpan(0, 20), password));
+    Throws<InvalidDataException>(() => vault.Decrypt("null"u8, password));
+    Throws<InvalidDataException>(() => vault.Decrypt(new byte[1_048_577], password));
+});
+Test("Control characters cannot become keystrokes in credential fields", () => Throws<InvalidDataException>(() => vault.Encrypt(data with { Naver = new Credentials("id\n", "pw") }, password)));
+Test("Short master passwords are rejected", () => Throws<ArgumentException>(() => vault.Encrypt(data, "123")));
+Test("Credential formatters never disclose secret values", () => Check(!data.ToString().Contains(data.Naver.Password) && !data.Naver.ToString().Contains(data.Naver.Password)));
+AsyncTest("Encrypted vault moves between independent folders", async () =>
+{
+    var first = Path.Combine(Area(), "first.pcvault"); var second = Path.Combine(Area(), "second.pcvault");
+    await VaultService.WriteAtomicAsync(first, encrypted); File.Copy(first, second);
+    Check(await vault.ReadAsync(second, password) == data); Check(File.Exists(first));
+});
+Test("Journal authentication detects edits", () =>
+{
+    var store = Store(Area()); var journal = new SessionJournal(); store.Save(journal); Check(store.Load(journal.Id).Id == journal.Id);
+    var path = Path.Combine(store.SessionPath(journal), "journal.json"); var node = JsonNode.Parse(File.ReadAllBytes(path))!;
+    var payload = Convert.FromBase64String((string)node["Payload"]!); payload[2] ^= 1; node["Payload"] = Convert.ToBase64String(payload); File.WriteAllText(path, node.ToJsonString());
+    Throws<InvalidDataException>(() => store.Load(journal.Id)); Check(store.Recover().Invalid == 1);
+});
+Test("A different journal key cannot authorize cleanup", () =>
+{
+    var root = Area(); var store = Store(root); var j = new SessionJournal(); store.Save(j);
+    Throws<InvalidDataException>(() => new JournalStore(store.Root, RandomNumberGenerator.GetBytes(32)).Load(j.Id));
+});
+Test("Malformed journal envelopes are counted without breaking recovery", () =>
+{
+    var store = Store(Area());
+    foreach (var text in new[] { "null", "{}", "{\"Payload\":null,\"Mac\":null}", "{\"Payload\":\"!\",\"Mac\":\"!\"}" })
+    {
+        var j = new SessionJournal(); store.Save(j);
+        File.WriteAllText(Path.Combine(store.SessionPath(j), "journal.json"), text);
+    }
+    var recovered = store.Recover(); Check(recovered.Invalid == 4 && recovered.Sessions.Count == 0);
+});
+Test("PID reuse and an unexpected executable never match an owned process", () =>
+{
+    using var current = System.Diagnostics.Process.GetCurrentProcess(); var tracked = ProcessTools.Track(current);
+    Check(ProcessTools.Match(tracked with { StartedUtcTicks = tracked.StartedUtcTicks - 1 }) == null);
+    Check(ProcessTools.Match(tracked with { Executable = "C:\\wrong-program.exe" }) == null);
+});
+Test("Completed sessions are not offered for recovery", () =>
+{
+    var store = Store(Area()); var j = new SessionJournal { Cleaned = true }; store.Save(j); Check(store.Recover().Sessions.Count == 0);
+});
+Test("Path traversal, root deletion and sibling-prefix escapes are rejected", () =>
+{
+    var root = Area(); Throws<IOException>(() => PathSafety.Child(root, "..\\outside"));
+    Throws<IOException>(() => PathSafety.Child(root, root));
+    Throws<IOException>(() => PathSafety.Child(root, "..\\" + Path.GetFileName(root) + "-sibling\\file"));
+    Throws<IOException>(() => PathSafety.Child(root, ".."));
+});
+Test("HTTPS origin validation excludes spoofed hosts, ports and userinfo", () =>
+{
+    Check(BrowserAutomation.IsTrustedAddress("https://accounts.google.com/signin", "accounts.google.com"));
+    foreach (var address in new[] { "accounts.google.com", "http://accounts.google.com", "https://accounts.google.com.attacker.test", "https://accounts.google.com@attacker.test", "https://accounts.google.com:444", "javascript:alert(1)", "https://accounts.google.com\n.attacker.test" })
+        Check(!BrowserAutomation.IsTrustedAddress(address, "accounts.google.com"), address);
+});
+JsonObject ExtensionEntry() => new() { ["manifest"] = new JsonObject { ["version"] = "2.8" }, ["path"] = SetupCatalog.ChzzkId + "\\2.8_0", ["disable_reasons"] = new JsonArray() };
+string ExtensionProfile(JsonObject entry, string preferenceFile = "Secure Preferences", bool installed = true)
+{
+    var profile = Area(); var folder = Path.Combine(profile, "Default"); Directory.CreateDirectory(folder);
+    var preferences = new JsonObject { ["extensions"] = new JsonObject { ["settings"] = new JsonObject { [SetupCatalog.ChzzkId] = entry } } };
+    File.WriteAllText(Path.Combine(folder, preferenceFile), preferences.ToJsonString());
+    if (installed)
+    {
+        var extension = Path.Combine(folder, "Extensions", SetupCatalog.ChzzkId, "2.8_0"); Directory.CreateDirectory(extension);
+        File.WriteAllText(Path.Combine(extension, "manifest.json"), "{\"version\":\"2.8\",\"manifest_version\":3}");
+    }
+    return profile;
+}
+Test("Installed Brave extensions without the legacy state field are recognized", () =>
+{
+    var entry = ExtensionEntry(); Check(entry["state"] == null);
+    Check(BrowserDetection.ReadExtension(ExtensionProfile(entry), SetupCatalog.ChzzkId) == ExtensionInstallationState.Enabled);
+    var noReasons = ExtensionEntry(); noReasons.Remove("disable_reasons");
+    Check(BrowserDetection.ReadExtension(ExtensionProfile(noReasons), SetupCatalog.ChzzkId) == ExtensionInstallationState.Enabled);
+});
+Test("Legacy extension preferences and numeric disable reasons remain compatible", () =>
+{
+    var entry = ExtensionEntry(); entry["state"] = 1; entry["disable_reasons"] = 0;
+    Check(BrowserDetection.ReadExtension(ExtensionProfile(entry, "Preferences"), SetupCatalog.ChzzkId) == ExtensionInstallationState.Enabled);
+});
+Test("Disabled, blocked and malformed extension states are never completed", () =>
+{
+    foreach (var (key, value) in new (string, JsonNode?)[] { ("state", JsonValue.Create(0)), ("state", JsonValue.Create("1")),
+        ("disable_reasons", new JsonArray(1)), ("disable_reasons", new JsonArray("bad")), ("disable_reasons", JsonValue.Create(2)),
+        ("disable_reasons", JsonValue.Create("bad")), ("blacklist", JsonValue.Create(true)), ("blacklist_state", JsonValue.Create(1)), ("blocklist_state", JsonValue.Create(1)) })
+    {
+        var entry = ExtensionEntry(); entry[key] = value;
+        Check(BrowserDetection.ReadExtension(ExtensionProfile(entry), SetupCatalog.ChzzkId) == ExtensionInstallationState.Disabled, key);
+    }
+});
+Test("Extension registration requires the matching installed manifest", () =>
+{
+    Check(BrowserDetection.ReadExtension(ExtensionProfile(ExtensionEntry(), installed: false), SetupCatalog.ChzzkId) == ExtensionInstallationState.NotInstalled);
+    var entry = ExtensionEntry(); entry["manifest"]!["version"] = "3.0";
+    Check(BrowserDetection.ReadExtension(ExtensionProfile(entry), SetupCatalog.ChzzkId) == ExtensionInstallationState.NotInstalled);
+    var orphan = ExtensionProfile(ExtensionEntry()); File.WriteAllText(Path.Combine(orphan, "Default", "Secure Preferences"), "{}");
+    Check(BrowserDetection.ReadExtension(orphan, SetupCatalog.ChzzkId) == ExtensionInstallationState.NotInstalled);
+});
+Test("Secure preferences override stale enabled preferences", () =>
+{
+    var disabled = ExtensionEntry(); disabled["disable_reasons"] = new JsonArray(1); var profile = ExtensionProfile(disabled);
+    var stale = ExtensionProfile(ExtensionEntry(), "Preferences");
+    File.Copy(Path.Combine(stale, "Default", "Preferences"), Path.Combine(profile, "Default", "Preferences"));
+    Check(BrowserDetection.ReadExtension(profile, SetupCatalog.ChzzkId) == ExtensionInstallationState.Disabled);
+});
+Test("Extension detection tolerates partially written or invalid preference files", () =>
+{
+    foreach (var text in new[] { "null", "[]", "{", "{\"extensions\":null}", "{\"extensions\":{\"settings\":[]}}" })
+    {
+        var profile = ExtensionProfile(ExtensionEntry()); File.WriteAllText(Path.Combine(profile, "Default", "Secure Preferences"), text);
+        Check(BrowserDetection.ReadExtension(profile, SetupCatalog.ChzzkId) != ExtensionInstallationState.Enabled);
+    }
+});
+Test("Extension detection rejects a registration pointing outside its own directory", () =>
+{
+    var entry = ExtensionEntry(); entry["path"] = "..\\..\\elsewhere";
+    Check(BrowserDetection.ReadExtension(ExtensionProfile(entry), SetupCatalog.ChzzkId) != ExtensionInstallationState.Enabled);
+    Throws<ArgumentException>(() => BrowserDetection.ReadExtension(Area(), "..\\outside"));
+});
+Test("YouTube account controls and CHZZK profile labels confirm the intended service", () =>
+{
+    foreach (var name in new[] { "계정", "Account menu", "Google 계정: 테스트", "Google Account: Test", "  계정\n메뉴  " })
+        Check(BrowserDetection.HasLoginEvidence(true, "https://www.youtube.com/", [new BrowserControl(name)]), name);
+    Check(BrowserDetection.HasLoginEvidence(true, "https://www.youtube.com/", [new BrowserControl("", "avatar-btn")]));
+    foreach (var name in new[] { "사용자 프로필", "내 정보", "프로필 메뉴 열기", "My profile", "로그아웃" })
+        Check(BrowserDetection.HasLoginEvidence(false, "https://chzzk.naver.com/", [new BrowserControl(name)]), name);
+});
+Test("Login evidence rejects signed-out pages, other sites and authentication screens", () =>
+{
+    foreach (var address in new[] { "https://attacker.example/", "https://www.youtube.com.attacker.example/", "http://www.youtube.com/", "https://accounts.google.com/" })
+        Check(!BrowserDetection.HasLoginEvidence(true, address, [new BrowserControl("계정", "avatar-btn")]));
+    Check(!BrowserDetection.HasLoginEvidence(false, "https://nid.naver.com/", [new BrowserControl("내 프로필")]));
+    Check(!BrowserDetection.HasLoginEvidence(true, "https://www.youtube.com/", [new BrowserControl("계정"), new BrowserControl("로그인")]));
+    Check(!BrowserDetection.HasLoginEvidence(false, "https://chzzk.naver.com/", [new BrowserControl("내 정보"), new BrowserControl("로그인하기")]));
+    Check(!BrowserDetection.HasLoginEvidence(true, "https://www.youtube.com/", [new BrowserControl("채널 아바타")]));
+    Check(!BrowserDetection.HasLoginEvidence(false, "https://chzzk.naver.com/", []));
+    Check(!BrowserDetection.IsAuthenticationAddress(true, "https://accounts.google.com.attacker.example/"));
+});
+Test("An elided address only accepts a matching full HTTPS document URL", () =>
+{
+    Check(BrowserDetection.DocumentAddressMatches("chzzk.naver.com/", "https://chzzk.naver.com/"));
+    Check(BrowserDetection.DocumentAddressMatches("youtube.com/watch", "https://www.youtube.com/watch"));
+    foreach (var full in new[] { "http://chzzk.naver.com/", "https://attacker.example/", "https://chzzk.naver.com.attacker.example/", "https://name@chzzk.naver.com/", "https://chzzk.naver.com:444/" })
+        Check(!BrowserDetection.DocumentAddressMatches("chzzk.naver.com/", full));
+});
+Test("Login field matching accepts the Google identifier and rejects passwords and OTPs", () =>
+{
+    Check(BrowserDetection.IsUserInput(true, "", "identifierId", false));
+    Check(BrowserDetection.IsUserInput(true, "이메일 또는 휴대전화", "", false));
+    Check(BrowserDetection.IsUserInput(false, "", "id", false));
+    Check(!BrowserDetection.IsUserInput(true, "인증 코드 입력", "otp", false));
+    Check(!BrowserDetection.IsUserInput(true, "Email", "identifierId", true));
+});
+Test("CHZZK's otherwise unlabeled toolbar profile is distinguished from channel profiles", () =>
+{
+    Check(BrowserDetection.HasLoginEvidence(false, "https://chzzk.naver.com/", [new BrowserControl("", "", "_container_xyz_1 _profile_button_mzph5_36")]));
+    Check(!BrowserDetection.HasLoginEvidence(false, "https://chzzk.naver.com/", [new BrowserControl("", "", "_profile_button_8vhvj_1810")]));
+    Check(!BrowserDetection.HasLoginEvidence(false, "https://chzzk.naver.com/", [new BrowserControl("로그인"), new BrowserControl("", "", "_profile_button_mzph5_36")]));
+});
+AsyncTest("Authentication waits through pending challenges without repeating submissions", async () =>
+{
+    int probes = 0;
+    Check(AuthenticationWaiter.AutomaticWindow >= TimeSpan.FromMinutes(10));
+    Check(await AuthenticationWaiter.WaitAsync(_ => Task.FromResult(++probes == 4), TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(2), CancellationToken.None));
+    Check(probes == 4);
+    Check(!await AuthenticationWaiter.WaitAsync(_ => Task.FromResult(false), TimeSpan.FromMilliseconds(35), TimeSpan.FromMilliseconds(2), CancellationToken.None));
+    using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(20)); bool cancelled = false;
+    try { await AuthenticationWaiter.WaitAsync(_ => Task.FromResult(false), TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(2), cancellation.Token); }
+    catch (OperationCanceledException) { cancelled = true; }
+    Check(cancelled);
+});
+Test("DPAPI protects the local journal key and snapshot payloads", () =>
+{
+    var bytes = RandomNumberGenerator.GetBytes(32); var protectedBytes = WindowsSecurity.Protect(bytes);
+    Check(!bytes.SequenceEqual(protectedBytes) && WindowsSecurity.Unprotect(protectedBytes).SequenceEqual(bytes));
+    var area = Area(); Check(WindowsSecurity.JournalKey(area).SequenceEqual(WindowsSecurity.JournalKey(area)));
+});
+Test("Unsigned downloads cannot be launched as official installers", () =>
+{
+    var path = Path.Combine(Area(), "fake.exe"); File.WriteAllText(path, "not an executable"); Throws<SetupException>(() => WindowsSecurity.VerifyPublisher(path, true));
+});
+AsyncTest("Interrupted downloads remove their partial file", async () =>
+{
+    var folder = Area(); using var cancellation = new CancellationTokenSource();
+    using var http = new HttpClient(new FakeHttpHandler(request => new HttpResponseMessage(HttpStatusCode.OK)
+    { RequestMessage = request, Content = new StreamContent(new InterruptedStream(cancellation)) }));
+    bool cancelled = false;
+    try { await new OfficialDownloads(http).AnyDeskAsync(folder, _ => { }, cancellation.Token); }
+    catch (OperationCanceledException) { cancelled = true; }
+    Check(cancelled && !File.Exists(Path.Combine(folder, "AnyDesk.exe.part")) && !File.Exists(Path.Combine(folder, "AnyDesk.exe")));
+});
+AsyncTest("An unexpected download redirect is rejected", async () =>
+{
+    var folder = Area(); using var http = new HttpClient(new FakeHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+    { RequestMessage = new HttpRequestMessage(HttpMethod.Get, "https://attacker.example.test/AnyDesk.exe"), Content = new ByteArrayContent([1, 2, 3]) }));
+    bool blocked = false;
+    try { await new OfficialDownloads(http).AnyDeskAsync(folder, _ => { }, CancellationToken.None); } catch (SetupException) { blocked = true; }
+    Check(blocked && Directory.GetFiles(folder).Length == 0);
+});
+AsyncTest("Tampered Brave release metadata cannot supply a third-party executable", async () =>
+{
+    var folder = Area(); using var http = new HttpClient(new FakeHttpHandler(request => new HttpResponseMessage(HttpStatusCode.OK)
+    { RequestMessage = request, Content = new StringContent("{\"assets\":[{\"name\":\"BraveBrowserStandaloneSilentSetup.exe.sha256\",\"browser_download_url\":\"https://attacker.example.test/hash\"}]}") }));
+    bool blocked = false;
+    try { await new OfficialDownloads(http).BraveAsync(folder, _ => { }, CancellationToken.None); } catch (SetupException) { blocked = true; }
+    Check(blocked && Directory.GetFiles(folder).Length == 0);
+});
+Test("AnyDesk existing configuration is restored byte for byte", () =>
+{
+    var area = Area(); var store = Store(area); var j = new SessionJournal(); store.Save(j);
+    var roaming = Path.Combine(area, "Roaming"); Directory.CreateDirectory(Path.Combine(roaming, "AnyDesk"));
+    var config = Path.Combine(roaming, "AnyDesk", "system.conf"); File.WriteAllText(config, "existing-secret-token");
+    var service = new AnyDeskState(store, roaming, () => false); service.Capture(j);
+    Check(!Encoding.UTF8.GetString(File.ReadAllBytes(Path.Combine(store.SessionPath(j), "anydesk.snapshot"))).Contains("existing-secret-token"));
+    File.WriteAllText(config, "session-new-data"); File.WriteAllText(Path.Combine(roaming, "AnyDesk", "new.trace"), "new-log");
+    service.Restore(j); Check(File.ReadAllText(config) == "existing-secret-token"); Check(!File.Exists(Path.Combine(roaming, "AnyDesk", "new.trace")));
+});
+Test("AnyDesk config created by this session is removed", () =>
+{
+    var area = Area(); var store = Store(area); var j = new SessionJournal(); store.Save(j); var roaming = Path.Combine(area, "Roaming"); Directory.CreateDirectory(roaming);
+    var service = new AnyDeskState(store, roaming, () => false); service.Capture(j); Directory.CreateDirectory(Path.Combine(roaming, "AnyDesk"));
+    File.WriteAllText(Path.Combine(roaming, "AnyDesk", "user.conf"), "new-data"); service.Restore(j); Check(!Directory.Exists(Path.Combine(roaming, "AnyDesk")));
+});
+Test("AnyDesk restore waits while another AnyDesk is running", () =>
+{
+    var area = Area(); var store = Store(area); var j = new SessionJournal(); store.Save(j); var roaming = Path.Combine(area, "Roaming"); Directory.CreateDirectory(roaming);
+    var service = new AnyDeskState(store, roaming, () => true); service.Capture(j); Throws<SetupException>(() => service.Restore(j)); Check(j.AnyDeskSnapshotTaken);
+});
+AsyncTest("Setup pauses for user action and resumes only the pending step", async () =>
+{
+    var calls = new Dictionary<string, int>(); var store = Store(Area());
+    var engine = new SetupCoordinator(store, (id, _, resume, _) =>
+    {
+        calls[id] = calls.GetValueOrDefault(id) + 1;
+        if (id == "google" && !resume) throw new UserActionRequiredException("Additional authentication");
+        return Task.CompletedTask;
+    });
+    engine.WaitingChanged += waiting => { if (waiting) engine.Continue(true); };
+    await engine.RunAsync(data, false, CancellationToken.None);
+    Check(engine.Journal!.Steps.Values.All(s => s == StepState.Completed)); Check(calls["google"] == 2 && calls["brave"] == 1);
+});
+AsyncTest("Retry does not rerun completed installation steps", async () =>
+{
+    var calls = new Dictionary<string, int>(); bool fail = true;
+    var engine = new SetupCoordinator(Store(Area()), (id, _, _, _) =>
+    { calls[id] = calls.GetValueOrDefault(id) + 1; if (id == "autochzzk" && fail) throw new SetupException("Offline"); return Task.CompletedTask; });
+    await engine.RunAsync(data, false, CancellationToken.None); Check(engine.Journal!.Steps["autochzzk"] == StepState.Failed);
+    fail = false; await engine.RunAsync(data, true, CancellationToken.None);
+    Check(calls["brave"] == 1 && calls["autochzzk"] == 2 && engine.Journal.Steps["autochzzk"] == StepState.Completed);
+});
+AsyncTest("Cancellation during authentication leaves a recoverable session", async () =>
+{
+    var store = Store(Area()); using var cancellation = new CancellationTokenSource();
+    var engine = new SetupCoordinator(store, (id, _, _, _) => { if (id == "naver") throw new UserActionRequiredException("2FA"); return Task.CompletedTask; });
+    engine.WaitingChanged += waiting => { if (waiting) cancellation.Cancel(); };
+    await engine.RunAsync(data, false, cancellation.Token); Check(engine.Journal!.Steps["naver"] == StepState.Cancelled); Check(store.Recover().Sessions.Count == 1);
+});
+AsyncTest("User-confirmed logins advance once and are preserved on retry and recovery", async () =>
+{
+    var calls = new Dictionary<string, int>(); var store = Store(Area()); bool fail = true;
+    var engine = new SetupCoordinator(store, (id, _, _, _) =>
+    {
+        calls[id] = calls.GetValueOrDefault(id) + 1;
+        if (id is "naver" or "google") throw new UserActionRequiredException("Account menu is unavailable");
+        if (id == "autochzzk" && fail) throw new SetupException("Offline");
+        return Task.CompletedTask;
+    });
+    engine.WaitingChanged += waiting => { if (waiting) Check(engine.ConfirmLogin()); };
+    Check(!engine.ConfirmLogin());
+    await engine.RunAsync(data, false, CancellationToken.None);
+    Check(engine.Journal!.Steps["naver"] == StepState.UserConfirmed && engine.Journal.Steps["google"] == StepState.UserConfirmed);
+    Check(store.Load(engine.Journal.Id).Steps["google"] == StepState.UserConfirmed);
+    fail = false; await engine.RunAsync(data, true, CancellationToken.None);
+    Check(calls["naver"] == 1 && calls["google"] == 1 && calls["autochzzk"] == 2);
+    Check(engine.WaitingStepId == null && !engine.ConfirmLogin());
+});
+AsyncTest("Completed two-factor authentication automatically advances without a second login attempt", async () =>
+{
+    var calls = new Dictionary<string, int>();
+    var engine = new SetupCoordinator(Store(Area()), (id, _, _, _) =>
+    {
+        calls[id] = calls.GetValueOrDefault(id) + 1;
+        if (id is "naver" or "google") throw new UserActionRequiredException("Waiting for 2FA");
+        return Task.CompletedTask;
+    }, async (_, token) => { await Task.Delay(30, token); return true; });
+    await engine.RunAsync(data, false, CancellationToken.None);
+    Check(engine.Journal!.Steps["naver"] == StepState.Completed && engine.Journal.Steps["google"] == StepState.Completed);
+    Check(calls["naver"] == 1 && calls["google"] == 1 && engine.WaitingStepId == null);
+});
+AsyncTest("Password and target edits reset only the affected completed steps", async () =>
+{
+    var engine = new SetupCoordinator(Store(Area()), (_, _, _, _) => Task.CompletedTask);
+    await engine.RunAsync(data, false, CancellationToken.None);
+    engine.Journal!.LoginPhases["naver"] = 2; engine.Journal.LoginPhases["google"] = 2; engine.Journal.AnyDeskConnectionRequested = true;
+    var updated = data with { Google = data.Google with { Password = "corrected-password" }, AnyDeskAddress = "987654321" };
+    engine.UpdateVault(data, updated);
+    Check(!engine.Journal.LoginPhases.ContainsKey("google") && engine.Journal.LoginPhases["naver"] == 2);
+    Check(engine.Journal.Steps["google"] == StepState.Pending && engine.Journal.Steps["naver"] == StepState.Completed && engine.Journal.Steps["brave"] == StepState.Completed);
+    Check(!engine.Journal.AnyDeskConnectionRequested && engine.Journal.Steps["anydesk"] == StepState.Pending);
+});
+AsyncTest("Session resume preserves the profile, completed installs and login submission phase", async () =>
+{
+    var store = Store(Area()); var first = new SetupCoordinator(store, (_, _, _, _) => Task.CompletedTask);
+    await first.RunAsync(data, false, CancellationToken.None); var journal = first.Journal!;
+    journal.Steps["naver"] = StepState.UserConfirmed; journal.Steps["google"] = StepState.Completed; journal.LoginPhases["google"] = 2;
+    var profile = Path.Combine(store.SessionPath(journal), "Profile"); Directory.CreateDirectory(profile); File.WriteAllText(Path.Combine(profile, "keep.txt"), "keep"); store.Save(journal);
+    var second = new SetupCoordinator(store); second.ResumeSession(journal.Id);
+    Check(File.Exists(Path.Combine(profile, "keep.txt")) && second.Journal!.Steps["brave"] == StepState.Completed);
+    Check(second.Journal!.Steps["naver"] == StepState.Pending && second.Journal.Steps["google"] == StepState.Pending && second.Journal.LoginPhases["google"] == 2);
+});
+AsyncTest("Manual login confirmation cannot complete extension installation", async () =>
+{
+    var engine = new SetupCoordinator(Store(Area()), (id, _, _, _) =>
+    { if (id == "decibel") throw new UserActionRequiredException("Install extension"); return Task.CompletedTask; });
+    engine.WaitingChanged += waiting => { if (waiting) { Check(!engine.ConfirmLogin()); engine.Continue(false); } };
+    await engine.RunAsync(data, false, CancellationToken.None);
+    Check(engine.Journal!.Steps["decibel"] == StepState.Skipped);
+});
+AsyncTest("Cancellation wins over a concurrent manual login confirmation", async () =>
+{
+    using var cancellation = new CancellationTokenSource();
+    var engine = new SetupCoordinator(Store(Area()), (id, _, _, _) =>
+    { if (id == "naver") throw new UserActionRequiredException("2FA"); return Task.CompletedTask; });
+    engine.WaitingChanged += waiting => { if (waiting) { cancellation.Cancel(); engine.ConfirmLogin(); } };
+    await engine.RunAsync(data, false, cancellation.Token);
+    Check(engine.Journal!.Steps["naver"] == StepState.Cancelled && engine.WaitingStepId == null);
+});
+AsyncTest("Failed browser setup blocks dependent steps but permits AnyDesk", async () =>
+{
+    var calls = new List<string>(); var engine = new SetupCoordinator(Store(Area()), (id, _, _, _) =>
+    { calls.Add(id); if (id == "brave") throw new SetupException("blocked"); return Task.CompletedTask; });
+    await engine.RunAsync(data, false, CancellationToken.None);
+    Check(calls.SequenceEqual(new[] { "brave", "anydesk" })); Check(engine.Journal!.Steps["google"] == StepState.Failed);
+});
+AsyncTest("Cleanup preserves original vaults and ordinary downloads", async () =>
+{
+    var area = Area(); var store = Store(area); var j = new SessionJournal(); store.Save(j);
+    Directory.CreateDirectory(Path.Combine(store.SessionPath(j), "Profile")); Directory.CreateDirectory(Path.Combine(store.SessionPath(j), "Downloads"));
+    File.WriteAllText(Path.Combine(store.SessionPath(j), "Profile", "Cookies"), "session-cookie");
+    var original = Path.Combine(area, "original.pcvault"); File.WriteAllBytes(original, encrypted); var ordinary = Path.Combine(area, "ordinary.pdf"); File.WriteAllText(ordinary, "user-download");
+    var errors = await new SetupCoordinator(store).CleanupAsync([j]); Check(errors.Count == 0); Check(File.Exists(original) && File.Exists(ordinary));
+    Check(!Directory.Exists(Path.Combine(store.SessionPath(j), "Profile")) && store.Load(j.Id).Cleaned);
+    Check((await new SetupCoordinator(store).CleanupAsync([store.Load(j.Id)])).Count == 0);
+});
+AsyncTest("A locked profile remains recoverable and a second cleanup succeeds", async () =>
+{
+    var area = Area(); var store = Store(area); var j = new SessionJournal(); store.Save(j); var profile = Path.Combine(store.SessionPath(j), "Profile"); Directory.CreateDirectory(profile);
+    var path = Path.Combine(profile, "Cookies"); File.WriteAllText(path, "locked-cookie"); var engine = new SetupCoordinator(store);
+    using (var locked = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+    { Check((await engine.CleanupAsync([j])).Count > 0); Check(!store.Load(j.Id).Cleaned); }
+    Check((await engine.CleanupAsync([j])).Count == 0 && store.Load(j.Id).Cleaned);
+});
+
+int failed = 0;
+try
+{
+    foreach (var test in tests)
+    {
+        try { await test.Run(); Console.WriteLine("PASS " + test.Name); }
+        catch (Exception ex) { failed++; Console.WriteLine("FAIL " + test.Name + " [" + ex.GetType().Name + "] " + ex.Message); }
+    }
+    Console.WriteLine($"RESULT {tests.Count - failed}/{tests.Count} passed");
+}
+finally
+{
+    // The full resolved target is always a unique child of this process's temp test root.
+    PathSafety.DeleteTree(Path.GetDirectoryName(testRoot)!, Path.GetFileName(testRoot));
+}
+return failed == 0 ? 0 : 1;
+
+sealed class FakeHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> response) : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => Task.FromResult(response(request));
+}
+
+sealed class InterruptedStream(CancellationTokenSource cancellation) : Stream
+{
+    private int reads;
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        if (++reads > 1) { cancellation.Cancel(); return ValueTask.FromCanceled<int>(cancellation.Token); }
+        buffer.Span[..16].Fill(42); return ValueTask.FromResult(16);
+    }
+    public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => throw new NotSupportedException();
+    public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+    public override void Flush() => throw new NotSupportedException();
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+}
