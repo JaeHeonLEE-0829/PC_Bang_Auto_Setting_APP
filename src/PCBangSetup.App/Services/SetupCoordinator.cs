@@ -70,7 +70,7 @@ public sealed class SetupCoordinator
                         if (choice == Continuation.ConfirmLogin)
                         { Update(step.Id, StepState.UserConfirmed, "사용자가 전용 Brave에서 로그인 완료를 직접 확인했습니다."); break; }
                         if (choice == Continuation.LoginDetected)
-                        { Update(step.Id, StepState.Completed, "로그인·추가 인증 완료를 자동으로 확인했습니다."); break; }
+                        { Update(step.Id, StepState.Completed, "로그인 완료를 자동으로 확인했습니다."); break; }
                     }
                 }
                 if (Journal.Steps.GetValueOrDefault(step.Id) == StepState.Running) Update(step.Id, StepState.Completed, "준비 완료");

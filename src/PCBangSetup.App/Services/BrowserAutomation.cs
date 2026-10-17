@@ -227,20 +227,21 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
             if (!invoked) { if (await ExtensionInstalledAsync(id, token)) return; await Task.Delay(500, token); }
         }
         if (!invoked) throw new UserActionRequiredException("해당 확장 프로그램의 공식 스토어에서 설치 버튼을 확인하지 못했습니다. 직접 설치하거나 Brave 버전과 매장 정책을 확인한 뒤 다시 확인해 주세요.");
-        await Task.Delay(800, token);
-        await Task.Run(() =>
+        bool installed = await ExtensionInstallWaiter.WaitAsync(ct => ExtensionInstalledAsync(id, ct), ct => Task.Run(() =>
         {
-            if (!On("chromewebstore.google.com") || !Address().Contains("/" + id, StringComparison.Ordinal)) return;
-            // Only Chrome's own permission UI (outside webpage documents) may be confirmed.
-            var confirm = Elements(Root(), ControlType.Button).FirstOrDefault(e => !InDocument(e) &&
-                Regex.IsMatch(e.Current.Name, "^(확장 프로그램 추가|확장 추가|Add extension)$", RegexOptions.IgnoreCase));
-            Invoke(confirm);
-        }, token);
-        for (int i = 0; i < 20; i++)
-        {
-            if (await ExtensionInstalledAsync(id, token)) return;
-            await Task.Delay(500, token);
-        }
+            // The exact HTTPS store item was verified immediately before invoking Add above.
+            // Only that session window's native confirmation outside web documents is eligible.
+            // Focusing the omnibox here can dismiss the permission bubble before it is confirmed.
+            try
+            {
+                var confirm = Elements(Root(), ControlType.Button).FirstOrDefault(e => !InDocument(e) && e.Current.IsEnabled &&
+                    Regex.IsMatch(e.Current.Name, "^(확장 프로그램 추가|확장 추가|Add extension)$", RegexOptions.IgnoreCase));
+                return Invoke(confirm);
+            }
+            catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException)
+            { return false; }
+        }, ct), TimeSpan.FromSeconds(45), TimeSpan.FromMilliseconds(500), token);
+        if (installed) return;
         throw new UserActionRequiredException("설치 완료를 확인하지 못했습니다. 전용 Brave에서 확장 설치 또는 권한 승인을 마친 뒤 다시 확인해 주세요.");
     }
 

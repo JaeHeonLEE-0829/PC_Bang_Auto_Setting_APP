@@ -348,6 +348,35 @@ Test("CHZZK's otherwise unlabeled toolbar profile is distinguished from channel 
     Check(!BrowserDetection.HasLoginEvidence(false, "https://chzzk.naver.com/", [new BrowserControl("", "", "_profile_button_8vhvj_1810")]));
     Check(!BrowserDetection.HasLoginEvidence(false, "https://chzzk.naver.com/", [new BrowserControl("로그인"), new BrowserControl("", "", "_profile_button_mzph5_36")]));
 });
+AsyncTest("Extension permissions can appear late and are confirmed once before registration completes", async () =>
+{
+    int probes = 0, confirmationProbes = 0, clicks = 0;
+    Check(await ExtensionInstallWaiter.WaitAsync(_ => Task.FromResult(++probes >= 6), _ =>
+    {
+        confirmationProbes++;
+        if (confirmationProbes < 3) return Task.FromResult(false);
+        clicks++; return Task.FromResult(true);
+    }, TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(2), CancellationToken.None));
+    Check(confirmationProbes == 3 && clicks == 1);
+});
+AsyncTest("An installed extension does not trigger another permission action", async () =>
+{
+    Check(await ExtensionInstallWaiter.WaitAsync(_ => Task.FromResult(true), _ => throw new Exception("No extra confirmation"),
+        TimeSpan.FromSeconds(1), TimeSpan.FromMilliseconds(2), CancellationToken.None));
+});
+AsyncTest("Extension wait timeout and cancellation preserve an incomplete installation", async () =>
+{
+    Check(!await ExtensionInstallWaiter.WaitAsync(_ => Task.FromResult(false), _ => Task.FromResult(false),
+        TimeSpan.FromMilliseconds(30), TimeSpan.FromMilliseconds(2), CancellationToken.None));
+    using var stop = new CancellationTokenSource(); stop.Cancel(); bool cancelled = false;
+    try
+    {
+        await ExtensionInstallWaiter.WaitAsync(_ => Task.FromResult(false), _ => Task.FromResult(false),
+            TimeSpan.FromSeconds(1), TimeSpan.FromMilliseconds(2), stop.Token);
+    }
+    catch (OperationCanceledException) { cancelled = true; }
+    Check(cancelled);
+});
 AsyncTest("Authentication waits through pending challenges without repeating submissions", async () =>
 {
     int probes = 0;
