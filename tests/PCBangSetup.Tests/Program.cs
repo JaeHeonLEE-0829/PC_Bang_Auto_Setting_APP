@@ -48,6 +48,17 @@ if (args.Length == 1 && args[0] == "--verify-installed-signatures")
 }
 
 var tests = new List<(string Name, Func<Task> Run)>();
+if (args.Length == 3 && args[0] == "--verify-session-login" && args[2] is "naver" or "google")
+{
+    var localRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PCBangSetup");
+    var localStore = new JournalStore(Path.Combine(localRoot, "Sessions"), WindowsSecurity.JournalKey(localRoot));
+    var journal = localStore.Load(args[1]);
+    if (journal.Cleaned) throw new InvalidOperationException("The session is cleaned.");
+    using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+    bool verified = await new BrowserAutomation(journal, localStore).VerifyLoginAsync(args[2] == "google", stop.Token, navigateToService: true);
+    Console.WriteLine($"Service={args[2]}; verifiedLogin={verified}; credentialsSubmitted=False");
+    return verified ? 0 : 1;
+}
 if (args.Length is 1 or 2 && args[0] == "--probe-service-tabs")
 {
     var localRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PCBangSetup");
@@ -891,6 +902,87 @@ AsyncTest("Completed two-factor authentication automatically advances without a 
     await engine.RunAsync(data, false, CancellationToken.None);
     Check(engine.Journal!.Steps["naver"] == StepState.Completed && engine.Journal.Steps["google"] == StepState.Completed);
     Check(calls["naver"] == 1 && calls["google"] == 1 && engine.WaitingStepId == null);
+});
+AsyncTest("A replaced login element is retried without a failed badge or another password submission", async () =>
+{
+    var store = Store(Area()); int submissions = 0, probes = 0; var failures = new List<string>();
+    SetupCoordinator? engine = null;
+    engine = new SetupCoordinator(store, (id, _, _, _) =>
+    {
+        if (id == "naver")
+        {
+            submissions++; engine!.Journal!.LoginPhases[id] = 2;
+            throw new UserActionRequiredException("Synthetic authentication in progress");
+        }
+        return Task.CompletedTask;
+    }, (_, _) => ++probes == 1
+        ? throw new System.Windows.Automation.ElementNotAvailableException("Synthetic DOM replacement") : Task.FromResult(true));
+    engine.Updated += update => { if (update.State == StepState.Failed) failures.Add(update.Id); };
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+    await engine.RunAsync(data, false, deadline.Token);
+    Check(engine.Journal!.Steps["naver"] == StepState.Completed && failures.Count == 0);
+    Check(submissions == 1 && probes == 2 && store.Load(engine.Journal.Id).LoginPhases["naver"] == 2);
+});
+AsyncTest("A login redirect during the step pauses and verifies without resubmitting credentials", async () =>
+{
+    var store = Store(Area()); int submissions = 0; SetupCoordinator? engine = null;
+    engine = new SetupCoordinator(store, (id, _, _, _) =>
+    {
+        if (id == "naver")
+        {
+            submissions++; engine!.Journal!.LoginPhases[id] = 2;
+            throw new System.Windows.Automation.ElementNotAvailableException("Synthetic redirect after submission");
+        }
+        return Task.CompletedTask;
+    }, (_, _) => Task.FromResult(true));
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+    await engine.RunAsync(data, false, deadline.Token);
+    Check(engine.Journal!.Steps["naver"] == StepState.Completed && submissions == 1);
+    Check(store.Load(engine.Journal.Id).LoginPhases["naver"] == 2);
+});
+AsyncTest("A vanished save-password popup cannot turn a verified login into a failure", async () =>
+{
+    int submissions = 0, dismisses = 0; var failed = new List<string>(); var store = Store(Area());
+    var engine = new SetupCoordinator(store, (id, _, _, _) =>
+    {
+        if (id == "naver") { submissions++; throw new UserActionRequiredException("Synthetic challenge"); }
+        return Task.CompletedTask;
+    }, (_, _) => Task.FromResult(true), _ =>
+    {
+        dismisses++; throw new System.Windows.Automation.ElementNotAvailableException("Synthetic popup replacement");
+    });
+    engine.Updated += update => { if (update.State == StepState.Failed) failed.Add(update.Id); };
+    await engine.RunAsync(data, false, CancellationToken.None);
+    Check(engine.Journal!.Steps["naver"] == StepState.Completed && store.Load(engine.Journal.Id).Steps["naver"] == StepState.Completed);
+    Check(submissions == 1 && dismisses == 1 && failed.Count == 0);
+});
+AsyncTest("Known post-login popup UI errors remain informational without retrying the popup", async () =>
+{
+    foreach (var error in new Exception[] { new UserActionRequiredException("Synthetic popup blocked"),
+        new System.Runtime.InteropServices.COMException(), new InvalidOperationException() })
+    {
+        int calls = 0, reports = 0;
+        await VerifiedLoginCleanup.RunAsync(_ => { calls++; throw error; }, _ => reports++, CancellationToken.None);
+        Check(calls == 1 && reports == 1);
+    }
+});
+AsyncTest("Cancellation after login confirmation still cancels setup and preserves submission history", async () =>
+{
+    using var stop = new CancellationTokenSource(); SetupCoordinator? engine = null;
+    engine = new SetupCoordinator(Store(Area()), (id, _, _, _) =>
+    {
+        if (id == "naver") { engine!.Journal!.LoginPhases[id] = 2; throw new UserActionRequiredException("Synthetic challenge"); }
+        return Task.CompletedTask;
+    }, (_, _) => Task.FromResult(true), ct => { stop.Cancel(); return Task.FromCanceled(ct); });
+    await engine.RunAsync(data, false, stop.Token);
+    Check(engine.Journal!.Steps["naver"] == StepState.Cancelled && engine.Journal.LoginPhases["naver"] == 2);
+});
+AsyncTest("Unexpected non-UI errors in post-login cleanup are not silently hidden", async () =>
+{
+    bool failed = false;
+    try { await VerifiedLoginCleanup.RunAsync(_ => throw new IOException("Synthetic storage error"), null, CancellationToken.None); }
+    catch (IOException) { failed = true; }
+    Check(failed);
 });
 AsyncTest("Password and target edits reset only the affected completed steps", async () =>
 {

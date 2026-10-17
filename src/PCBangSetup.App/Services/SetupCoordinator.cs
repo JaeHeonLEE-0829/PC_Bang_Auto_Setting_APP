@@ -15,14 +15,15 @@ public sealed class SetupCoordinator
     public string? WaitingStepId { get; private set; }
     private readonly Func<string, VaultData, bool, CancellationToken, Task>? stepRunner;
     private readonly Func<string, CancellationToken, Task<bool>>? loginProbe;
+    private readonly Func<CancellationToken, Task>? loginCleanup;
     public SessionJournal? Journal { get; private set; }
     public event Action<StepUpdate>? Updated;
     public event Action<string>? Logged;
     public event Action<bool>? WaitingChanged;
 
     public SetupCoordinator(JournalStore store, Func<string, VaultData, bool, CancellationToken, Task>? stepRunner = null,
-        Func<string, CancellationToken, Task<bool>>? loginProbe = null)
-    { this.store = store; this.stepRunner = stepRunner; this.loginProbe = loginProbe; anyDesk = new AnyDeskState(store); }
+        Func<string, CancellationToken, Task<bool>>? loginProbe = null, Func<CancellationToken, Task>? loginCleanup = null)
+    { this.store = store; this.stepRunner = stepRunner; this.loginProbe = loginProbe; this.loginCleanup = loginCleanup; anyDesk = new AnyDeskState(store); }
 
     public async Task RunAsync(VaultData vault, bool onlyFailed, CancellationToken token)
     {
@@ -53,7 +54,7 @@ public sealed class SetupCoordinator
                     Update(step.Id, StepState.Running, resume ? "완료 여부를 다시 확인하고 있습니다." : "준비하고 있습니다.");
                     try
                     {
-                        await RunStepAsync(step.Id, vault, resume, token);
+                        await RunStepWithLoginScreenRecoveryAsync(step.Id, vault, resume, token);
                         break;
                     }
                     catch (UserActionRequiredException ex)
@@ -80,10 +81,9 @@ public sealed class SetupCoordinator
                         if (choice == Continuation.LoginDetected)
                         {
                             Update(step.Id, StepState.Completed, "로그인 완료를 자동으로 확인했습니다.");
-                            if (stepRunner == null)
-                                try { await browser!.DismissPasswordSavePromptAsync(token); }
-                                catch (Exception dismissError) when (dismissError is UserActionRequiredException or System.Runtime.InteropServices.COMException or InvalidOperationException)
-                                { Logged?.Invoke(SafeMessage(dismissError)); }
+                            await VerifiedLoginCleanup.RunAsync(ct => loginCleanup != null ? loginCleanup(ct)
+                                : stepRunner == null ? browser!.DismissPasswordSavePromptAsync(ct) : Task.CompletedTask,
+                                message => Logged?.Invoke(message), token);
                             break;
                         }
                     }
@@ -147,7 +147,7 @@ public sealed class SetupCoordinator
                 return loginProbe != null ? await loginProbe(id, probeToken)
                     : await browser!.VerifyLoginAsync(id == "google", probeToken, allowFocus: false);
             }
-            catch (Exception ex) when (ex is UserActionRequiredException or SetupException or System.Runtime.InteropServices.COMException or InvalidOperationException)
+            catch (Exception ex) when (ex is UserActionRequiredException or SetupException or System.Windows.Automation.ElementNotAvailableException or System.Runtime.InteropServices.COMException or InvalidOperationException)
             { return false; }
         }, AuthenticationWaiter.AutomaticWindow, TimeSpan.FromSeconds(2), token);
         if (confirmed) pending.TrySetResult(Continuation.LoginDetected);
@@ -179,6 +179,16 @@ public sealed class SetupCoordinator
         store.Save(Journal);
     }
 
+    private async Task RunStepWithLoginScreenRecoveryAsync(string id, VaultData vault, bool resume, CancellationToken token)
+    {
+        try { await RunStepAsync(id, vault, resume, token); }
+        catch (System.Windows.Automation.ElementNotAvailableException) when (id is "naver" or "google")
+        {
+            throw new UserActionRequiredException("로그인 화면이 전환되어 현재 상태를 다시 확인하고 있습니다. 로그인 실패로 판정하지 않았습니다. 전용 Brave에서 필요한 인증만 완료해 주세요.",
+                loginInputPending: Journal!.LoginPhases.GetValueOrDefault(id) < 2);
+        }
+    }
+
     private async Task RunStepAsync(string id, VaultData vault, bool resume, CancellationToken token)
     {
         if (stepRunner != null) { await stepRunner(id, vault, resume, token); return; }
@@ -191,7 +201,8 @@ public sealed class SetupCoordinator
             case "google":
                 var credentials = id == "google" ? vault.Google : vault.Naver;
                 if (!credentials.IsConfigured) { Update(id, StepState.Skipped, "보관함에 계정이 등록되지 않았습니다."); break; }
-                await browser!.LoginAsync(id == "google", credentials, () => store.Save(Journal!), token); break;
+                await browser!.LoginAsync(id == "google", credentials, () => store.Save(Journal!), token);
+                Update(id, StepState.Completed, "로그인 완료를 자동으로 확인했습니다."); break;
             case "anydesk":
                 await PrepareAnyDeskAsync(vault.AnyDeskAddress, vault.AnyDeskPassword, vault.AnyDeskRememberLogin, token);
                 Update(id, StepState.Completed, !Journal!.AnyDeskConnectionRequested ? "AnyDesk 준비 완료 · 자동 연결 사용 안 함"

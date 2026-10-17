@@ -485,7 +485,7 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
             token.ThrowIfCancellationRequested();
             try
             {
-                if (await Task.Run(() =>
+                bool detected = await Task.Run(() =>
                 {
                     var address = Address(allowFocus);
                     if (!BrowserDetection.IsServiceAddress(google, address)) return false;
@@ -496,7 +496,6 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
                         .Select(e => new BrowserControl(e.Current.Name, e.Current.AutomationId, e.Current.ClassName)).ToArray();
                     if (BrowserDetection.HasLoginEvidence(google, address, controls))
                     {
-                        if (allowFocus) DismissPasswordSavePrompt();
                         return true;
                     }
                     if (!google && allowFocus)
@@ -520,7 +519,12 @@ public sealed class BrowserAutomation(SessionJournal journal, JournalStore store
                         }
                     }
                     return false;
-                }, token)) return true;
+                }, token);
+                if (detected)
+                {
+                    if (allowFocus) await VerifiedLoginCleanup.RunAsync(ct => DismissPasswordSavePromptAsync(ct), report, token);
+                    return true;
+                }
             }
             catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException)
             { /* Redirects and dynamically replaced account menus can invalidate a UIA snapshot. */ }
