@@ -9,6 +9,9 @@ using PCBangSetup.Core;
 
 if (args.Length == 2 && args[0] == "--probe-progress-overlay") return await ProgressOverlayProbe.RunAsync(args[1]);
 
+// Installs and removes the real CloudVault: for an empty Windows Sandbox, refused on a PC that has one.
+if (args.Length == 2 && args[0] == "--probe-cloudvault-step") return await CloudVaultProbe.RunAsync(args[1]);
+
 if (args.Length == 1 && args[0] == "--probe-semantic-v16") return await SemanticBrowserProbe.RunAsync();
 if (args.Length == 2 && args[0] == "--cleanup-semantic-probe") return await SemanticBrowserProbe.CleanupAsync(args[1]);
 
@@ -285,7 +288,7 @@ AsyncTest("An old six-step session adds PiP and defaults while preserving instal
     Check(engine.Journal!.Steps["pip"] == StepState.Pending && engine.Journal.Steps["browserdefaults"] == StepState.Pending);
     Check(engine.Journal.LoginPhases["naver"] == 2 && engine.Journal.LoginPhases["google"] == 2);
     await engine.RunAsync(new VaultData(), true, CancellationToken.None);
-    Check(calls.SequenceEqual(new[] { "browserdefaults", "pip", "naver", "google" }));
+    Check(calls.SequenceEqual(new[] { "browserdefaults", "pip", "naver", "google", "cloudvault" }));
     Check(engine.Journal.Steps["brave"] == StepState.Completed && engine.Journal.AnyDeskConnectionRequested);
 });
 AsyncTest("Unverified homepage changes cannot advance into search settings", async () =>
@@ -1351,12 +1354,12 @@ AsyncTest("Cancellation wins over a concurrent manual login confirmation", async
     await engine.RunAsync(data, false, cancellation.Token);
     Check(engine.Journal!.Steps["naver"] == StepState.Cancelled && engine.WaitingStepId == null);
 });
-AsyncTest("Failed browser setup blocks dependent steps but permits AnyDesk", async () =>
+AsyncTest("Failed browser setup blocks dependent steps but permits CloudVault and AnyDesk", async () =>
 {
     var calls = new List<string>(); var engine = new SetupCoordinator(Store(Area()), (id, _, _, _) =>
     { calls.Add(id); if (id == "brave") throw new SetupException("blocked"); return Task.CompletedTask; });
     await engine.RunAsync(data, false, CancellationToken.None);
-    Check(calls.SequenceEqual(new[] { "brave", "anydesk" })); Check(engine.Journal!.Steps["google"] == StepState.Failed);
+    Check(calls.SequenceEqual(new[] { "brave", "cloudvault", "anydesk" })); Check(engine.Journal!.Steps["google"] == StepState.Failed);
 });
 AsyncTest("Cleanup preserves original vaults and ordinary downloads", async () =>
 {
@@ -1436,6 +1439,7 @@ AsyncTest("A locked portable download retains recovery state until the next clea
 });
 
 SemanticRegressionTests.Register(Test, AsyncTest, Area, Store);
+CloudVaultTests.Register(Test, AsyncTest, Area, Store);
 
 int failed = 0;
 try

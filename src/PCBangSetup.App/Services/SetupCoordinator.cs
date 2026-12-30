@@ -9,6 +9,7 @@ public sealed class SetupCoordinator
     private readonly JournalStore store;
     private readonly OfficialDownloads downloads = new();
     private readonly AnyDeskState anyDesk;
+    private readonly CloudVaultSetup cloudVault;
     private BrowserAutomation? browser;
     private enum Continuation { Retry, Skip, ConfirmLogin, LoginDetected }
     private TaskCompletionSource<Continuation>? continuation;
@@ -22,8 +23,8 @@ public sealed class SetupCoordinator
     public event Action<bool>? WaitingChanged;
 
     public SetupCoordinator(JournalStore store, Func<string, VaultData, bool, CancellationToken, Task>? stepRunner = null,
-        Func<string, CancellationToken, Task<bool>>? loginProbe = null, Func<CancellationToken, Task>? loginCleanup = null)
-    { this.store = store; this.stepRunner = stepRunner; this.loginProbe = loginProbe; this.loginCleanup = loginCleanup; anyDesk = new AnyDeskState(store); }
+        Func<string, CancellationToken, Task<bool>>? loginProbe = null, Func<CancellationToken, Task>? loginCleanup = null, CloudVaultSetup? cloudVault = null)
+    { this.cloudVault = cloudVault ?? new CloudVaultSetup(CloudVaultPaths.Current, new CloudVaultSystem(CloudVaultPaths.Current), downloads, new GoogleDriveSignIn(OfficialDownloads.DefaultHttp)); this.store = store; this.stepRunner = stepRunner; this.loginProbe = loginProbe; this.loginCleanup = loginCleanup; anyDesk = new AnyDeskState(store); }
 
     public async Task RunAsync(VaultData vault, bool onlyFailed, CancellationToken token)
     {
@@ -44,7 +45,7 @@ public sealed class SetupCoordinator
         {
             if (onlyFailed && Journal.Steps.GetValueOrDefault(step.Id) is StepState.Completed or StepState.UserConfirmed or StepState.Skipped) continue;
             if (token.IsCancellationRequested) break;
-            if (step.Id is not "brave" and not "anydesk" && Journal.Steps.GetValueOrDefault("brave") != StepState.Completed)
+            if (step.Id is not "brave" and not "cloudvault" and not "anydesk" && Journal.Steps.GetValueOrDefault("brave") != StepState.Completed)
             { Update(step.Id, StepState.Failed, "Brave 준비 후 다시 시도해 주세요."); continue; }
             try
             {
@@ -144,6 +145,8 @@ public sealed class SetupCoordinator
             // preserving the submission phase, so recovery never resubmits a password for 2FA.
             if ((step.Id is "naver" or "google") && (state is StepState.Completed or StepState.UserConfirmed)) state = StepState.Pending;
             if (step.Id == "anydesk" && !recovered.AnyDeskConnectionRequested) state = StepState.Pending;
+            // CloudVault's previews may have been switched on since, and its sign-in may have ended.
+            if (step.Id == "cloudvault" && state is StepState.Completed) state = StepState.Pending;
             Update(step.Id, state, state is StepState.Completed or StepState.UserConfirmed ? "이전 세션에서 완료했습니다." : "이전 세션을 이어서 확인합니다.");
         }
         Logged?.Invoke("이전 전용 브라우저와 설치 상태를 이어갑니다.");
@@ -187,6 +190,8 @@ public sealed class SetupCoordinator
             Journal.AnyDeskRememberLoginApplied = false; Journal.AnyDeskRememberLoginRequested = false;
             Update("anydesk", StepState.Pending, "AnyDesk 주소·접속 비밀번호·자동 로그인 설정을 수정했습니다. 다시 시도하면 변경한 설정으로 연결을 요청합니다.");
         }
+        if (!CloudVaultConnection.Same(previous.CloudVault, updated.CloudVault))
+            Update("cloudvault", StepState.Pending, "CloudVault 연결을 수정했습니다. 다시 시도하면 변경한 연결로 준비합니다.");
         store.Save(Journal);
     }
 
@@ -234,6 +239,11 @@ public sealed class SetupCoordinator
                 if (!credentials.IsConfigured) { Update(id, StepState.Skipped, "보관함에 계정이 등록되지 않았습니다."); break; }
                 await browser!.LoginAsync(id == "google", credentials, () => store.Save(Journal!), token);
                 Update(id, StepState.Completed, "로그인 완료를 자동으로 확인했습니다."); break;
+            case "cloudvault":
+                if (vault.CloudVault == null)
+                { Update(id, StepState.Skipped, "보관함에 CloudVault 연결이 없습니다. 집 PC에서 ‘비밀번호·주소 수정’의 ‘이 PC의 CloudVault 연결 가져오기’로 등록할 수 있습니다."); break; }
+                await PrepareCloudVaultAsync(vault.CloudVault, token);
+                Update(id, StepState.Completed, "설치 · Google 연결 확인 · 썸네일과 미리보기 모두 꺼짐"); break;
             case "anydesk":
                 await PrepareAnyDeskAsync(vault.AnyDeskAddress, vault.AnyDeskPassword, vault.AnyDeskRememberLogin, token);
                 Update(id, StepState.Completed, !Journal!.AnyDeskConnectionRequested ? "AnyDesk 준비 완료 · 자동 연결 사용 안 함"
@@ -293,6 +303,20 @@ public sealed class SetupCoordinator
         token.ThrowIfCancellationRequested();
         browser ??= new BrowserAutomation(j, store, message => Logged?.Invoke(message));
         await browser.StartAsync(token);
+    }
+
+    private async Task PrepareCloudVaultAsync(CloudVaultConnection connection, CancellationToken token)
+    {
+        var j = Journal!;
+        // Google's page opens as a tab of the dedicated browser, where the user is signed in and answers it.
+        Func<string, CancellationToken, Task>? open = j.Steps.GetValueOrDefault("brave") != StepState.Completed || j.BraveExecutable == null ? null : async (url, ct) =>
+        {
+            browser ??= new BrowserAutomation(j, store, message => Logged?.Invoke(message));
+            await browser.StartAsync(ct);
+            using var process = ProcessTools.Start(j.BraveExecutable, "--user-data-dir=" + Path.Combine(store.SessionPath(j), "Profile"), url);
+        };
+        await cloudVault.PrepareAsync(j, connection, Path.Combine(store.SessionPath(j), "Downloads"), open,
+            m => Updated?.Invoke(new StepUpdate("cloudvault", StepState.Running, m)), m => Logged?.Invoke(m), () => store.Save(j), token);
     }
 
     private async Task PrepareAnyDeskAsync(string address, string password, bool remember, CancellationToken token)
@@ -388,6 +412,8 @@ public sealed class SetupCoordinator
                 try { anyDesk.Restore(session); }
                 catch (Exception ex) { localErrors.Add("AnyDesk 설정 복구: " + SafeMessage(ex)); }
             }
+            try { localErrors.AddRange(await cloudVault.CleanupAsync(session, m => Logged?.Invoke(m), () => store.Save(session))); }
+            catch (Exception ex) { localErrors.Add("CloudVault 정리: " + SafeMessage(ex)); }
             try { await RemoveOwnedBraveAsync(session); }
             catch (Exception ex) { localErrors.Add("Brave 제거: " + SafeMessage(ex)); }
             foreach (var relative in new[] { "Profile", "Downloads" })

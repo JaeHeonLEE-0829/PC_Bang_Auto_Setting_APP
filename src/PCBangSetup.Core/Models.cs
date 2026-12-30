@@ -18,6 +18,8 @@ public sealed record VaultData
     public string AnyDeskPassword { get; init; } = "";
     public bool AnyDeskRememberLogin { get; init; }
     public string AnyDeskSettingsRevision { get; init; } = "";
+    /// <summary>The CloudVault connection taken from the user's own PC; null while none was taken.</summary>
+    public CloudVaultConnection? CloudVault { get; init; }
     public override string ToString() => "[잠금 해제된 보관함]";
 }
 
@@ -53,7 +55,22 @@ public sealed class SessionJournal
     public bool AnyDeskRememberLoginApplied { get; set; }
     public bool AnyDeskRememberLoginRequested { get; set; }
     public string AnyDeskSettingsRevision { get; set; } = "";
+    public CloudVaultChanges? CloudVault { get; set; }
 }
+
+/// <summary>What this session added for CloudVault, written down before each change. Holds no account data.</summary>
+public sealed class CloudVaultChanges
+{
+    public bool OwnsInstallation { get; set; }
+    public bool OwnsProfile { get; set; }
+    public bool OwnsRcloneConfig { get; set; }
+    public bool OwnsRclone { get; set; }
+    public bool OwnsCache { get; set; }
+    /// <summary>The preview settings as they were in a profile that is not ours; null while nothing was changed.</summary>
+    public CloudVaultPreviewBackup? Previews { get; set; }
+}
+
+public sealed record CloudVaultPreviewBackup(string? Preview, bool? FolderPreviews, bool? Thumbnails);
 
 public static class AnyDeskTarget
 {
@@ -92,6 +109,7 @@ public static class SetupCatalog
         ("pip", "Picture-in-Picture · Google", "영상을 항상 위 작은 창으로 시청 · Alt+P"),
         ("naver", "치지직 로그인", "네이버 로그인 · 추가 인증 시 대기"),
         ("google", "YouTube 로그인", "Google 로그인 · 추가 인증 시 대기"),
+        ("cloudvault", "CloudVault", "설치 · 내 클라이언트 ID로 Google 연결 · 미리보기 끄기"),
         ("anydesk", "AnyDesk", "집 PC 주소 자동 전달 · 연결 요청")
     ];
 }

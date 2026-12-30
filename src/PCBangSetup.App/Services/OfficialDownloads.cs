@@ -8,7 +8,7 @@ namespace PCBangSetup.App.Services;
 
 public sealed class OfficialDownloads
 {
-    private static readonly HttpClient DefaultHttp = CreateClient();
+    internal static readonly HttpClient DefaultHttp = CreateClient();
     private readonly HttpClient http;
     public OfficialDownloads(HttpClient? client = null) => http = client ?? DefaultHttp;
     private static HttpClient CreateClient()
@@ -46,6 +46,40 @@ public sealed class OfficialDownloads
         }
         WindowsSecurity.VerifyPublisher(path, true);
         return path;
+    }
+
+    public Task<string> CloudVaultAsync(string folder, Action<string> progress, CancellationToken token) =>
+        GitHubAssetAsync("JaeHeonLEE-0829/CloudVault", @"^CloudVault\.Setup\.\d+\.\d+\.\d+\.exe$", "CloudVault", folder, progress, token);
+
+    /// <summary>rclone, the program CloudVault talks to Google Drive with, as its official ZIP.</summary>
+    public Task<string> RcloneAsync(string folder, Action<string> progress, CancellationToken token) =>
+        GitHubAssetAsync("rclone/rclone", @"^rclone-v\d+\.\d+\.\d+-windows-amd64\.zip$", "rclone", folder, progress, token);
+
+    /// <summary>The one matching file of a repository's latest release, checked against the SHA-256 GitHub states for it.</summary>
+    private async Task<string> GitHubAssetAsync(string repository, string pattern, string product, string folder, Action<string> progress, CancellationToken token)
+    {
+        progress($"공식 {product} 배포 정보를 확인하고 있습니다.");
+        using var response = await http.GetAsync($"https://api.github.com/repos/{repository}/releases/latest", token);
+        response.EnsureSuccessStatusCode();
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStreamAsync(token));
+        var matches = json.RootElement.GetProperty("assets").EnumerateArray().Where(x => Regex.IsMatch(x.GetProperty("name").GetString() ?? "", pattern)).ToArray();
+        if (matches.Length != 1) throw new SetupException($"공식 {product} 설치 파일을 찾지 못했습니다.");
+        string name = matches[0].GetProperty("name").GetString()!, url = matches[0].GetProperty("browser_download_url").GetString() ?? "";
+        if (!url.StartsWith($"https://github.com/{repository}/releases/download/", StringComparison.Ordinal)) throw new SetupException("공식 배포 주소를 확인할 수 없습니다.");
+        string expected = matches[0].TryGetProperty("digest", out var digest) && digest.ValueKind == JsonValueKind.String ? digest.GetString()! : "";
+        if (!Regex.IsMatch(expected, "(?i)^sha256:[0-9a-f]{64}$")) throw new SetupException($"{product} 배포 파일의 검증값이 올바르지 않습니다.");
+        var path = PathSafety.Child(folder, name);
+        async Task<bool> Verified()
+        {
+            await using var input = File.OpenRead(path);
+            return ("sha256:" + Convert.ToHexString(await SHA256.HashDataAsync(input, token))).Equals(expected, StringComparison.OrdinalIgnoreCase);
+        }
+        // A retry after a later failure does not download the same file again.
+        if (File.Exists(path) && await Verified()) return path;
+        await DownloadAsync(url, path, progress, token);
+        if (await Verified()) return path;
+        File.Delete(path);
+        throw new SetupException("다운로드 검증에 실패했습니다. 다시 시도해 주세요.");
     }
 
     public async Task<string> AnyDeskAsync(string folder, Action<string> progress, CancellationToken token)

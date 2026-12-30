@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using PCBangSetup.App.Services;
 using PCBangSetup.Core;
 
 namespace PCBangSetup.App;
@@ -34,6 +35,8 @@ public sealed class VaultEditor : Window
     private readonly PasswordBox naverPassword = new(), googlePassword = new(), master = new(), confirm = new();
     private readonly PasswordBox anyDeskPassword = new();
     private readonly CheckBox anyDeskRemember = new() { Content = "AnyDesk의 ‘다음부터 자동 로그인’도 체크" };
+    private readonly TextBlock cloudVaultText = new() { TextWrapping = TextWrapping.Wrap, FontSize = 11, Margin = new Thickness(0, 6, 0, 0) };
+    private CloudVaultConnection? cloudVault;
     public byte[]? Encrypted { get; private set; }
     public VaultData? Data { get; private set; }
 
@@ -49,6 +52,7 @@ public sealed class VaultEditor : Window
             anyDeskPassword.Password = existing.AnyDeskPassword;
             anyDeskRemember.IsChecked = existing.AnyDeskRememberLogin;
             naver.IsReadOnly = google.IsReadOnly = true;
+            cloudVault = existing.CloudVault;
         }
         WindowStartupLocation = WindowStartupLocation.CenterOwner; ResizeMode = ResizeMode.CanResize;
         var panel = new StackPanel { Margin = new Thickness(26) };
@@ -65,6 +69,7 @@ public sealed class VaultEditor : Window
         panel.Children.Add(new TextBlock { Text = "입력하면 연결할 때 자동 사용합니다. 비워두면 AnyDesk에서 직접 입력합니다.", TextWrapping = TextWrapping.Wrap, FontSize = 11 });
         panel.Children.Add(anyDeskRemember);
         panel.Children.Add(new TextBlock { Text = "자동 로그인은 이 PC의 AnyDesk에 로그인 토큰을 기억합니다. 원격 PC에서 이 기능을 허용해야 합니다.", TextWrapping = TextWrapping.Wrap, FontSize = 11 });
+        AddCloudVault(panel);
         Add(panel, "보관함 암호 · 10자 이상", master); Add(panel, "보관함 암호 다시 입력", confirm);
         var error = new TextBlock { Foreground = System.Windows.Media.Brushes.Firebrick, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 12, 0, 0) }; panel.Children.Add(error);
         var save = new Button { Content = existing == null ? "암호화하고 저장 위치 선택" : "암호화하고 변경 저장", Style = (Style)FindResource("PrimaryButton"), Margin = new Thickness(0, 14, 0, 0) };
@@ -79,7 +84,7 @@ public sealed class VaultEditor : Window
                 bool remember = anyDeskRemember.IsChecked == true;
                 string revision = existing != null && address == AnyDeskTarget.Normalize(existing.AnyDeskAddress) && remotePassword == existing.AnyDeskPassword && remember == existing.AnyDeskRememberLogin
                     ? existing.AnyDeskSettingsRevision : Guid.NewGuid().ToString("N");
-                var data = new VaultData { Name = name.Text.Trim(), Naver = new Credentials(naver.Text.Trim(), naverPassword.Password), Google = new Credentials(google.Text.Trim(), googlePassword.Password), AnyDeskAddress = address, AnyDeskPassword = remotePassword, AnyDeskRememberLogin = remember, AnyDeskSettingsRevision = revision };
+                var data = new VaultData { Name = name.Text.Trim(), Naver = new Credentials(naver.Text.Trim(), naverPassword.Password), Google = new Credentials(google.Text.Trim(), googlePassword.Password), AnyDeskAddress = address, AnyDeskPassword = remotePassword, AnyDeskRememberLogin = remember, AnyDeskSettingsRevision = revision, CloudVault = cloudVault };
                 string password = master.Password;
                 Encrypted = await Task.Run(() => new VaultService().Encrypt(data, password));
                 Data = data; DialogResult = true;
@@ -91,6 +96,31 @@ public sealed class VaultEditor : Window
         };
         panel.Children.Add(save); Content = new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         Closed += (_, _) => { naverPassword.Clear(); googlePassword.Clear(); anyDeskPassword.Clear(); master.Clear(); confirm.Clear(); };
+    }
+
+    private void AddCloudVault(Panel panel)
+    {
+        panel.Children.Add(new TextBlock { Text = "CloudVault 연결 · 선택", Style = (Style)Application.Current.FindResource("Label") });
+        var take = new Button { Content = "이 PC의 CloudVault 연결 가져오기", Padding = new Thickness(12, 7, 12, 7) };
+        var remove = new Button { Content = "연결 빼기", Padding = new Thickness(12, 7, 12, 7), Margin = new Thickness(8, 0, 0, 0) };
+        void Show(string? problem = null)
+        {
+            remove.IsEnabled = cloudVault != null;
+            cloudVaultText.Text = problem ?? (cloudVault == null
+                ? "CloudVault를 쓰는 집 PC에서 누르세요. 클라이언트 ID·Google 로그인·보관함 열쇠를 이 암호화 보관함에 담아 피시방에서 바로 연결합니다. 비워두면 CloudVault를 건너뜁니다."
+                : $"담긴 연결: 클라이언트 ID {cloudVault.MaskedClientId}. 피시방에서 설치·로그인하고 썸네일과 미리보기를 모두 끕니다.");
+            if (problem == null) cloudVaultText.ClearValue(TextBlock.ForegroundProperty); else cloudVaultText.Foreground = System.Windows.Media.Brushes.Firebrick;
+        }
+        take.Click += (_, _) =>
+        {
+            var paths = CloudVaultPaths.Current;
+            try { cloudVault = CloudVaultConnection.Import(paths.Settings, paths.RcloneConfig); Show(); }
+            catch (InvalidDataException ex) { Show(ex.Message); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Show("CloudVault 설정 파일을 읽지 못했습니다. 잠시 뒤 다시 눌러 주세요."); }
+        };
+        remove.Click += (_, _) => { cloudVault = null; Show(); };
+        var row = new WrapPanel(); row.Children.Add(take); row.Children.Add(remove);
+        panel.Children.Add(row); panel.Children.Add(cloudVaultText); Show();
     }
 
     private static void Add(Panel panel, string label, Control control)

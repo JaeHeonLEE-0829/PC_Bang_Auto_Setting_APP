@@ -308,7 +308,13 @@ public partial class MainWindow : Window
     private IEnumerable<SessionJournal> PendingSessions() => recovered.Concat(coordinator.Journal == null ? [] : new[] { coordinator.Journal })
         .Where(j => !j.Cleaned).DistinctBy(j => j.Id).ToArray();
 
-    private async void Cleanup(object sender, RoutedEventArgs e) => await CleanupAll();
+    private async void Cleanup(object sender, RoutedEventArgs e)
+    {
+        // CloudVault is ended with its transfers; the exit dialog says the same.
+        if (PendingSessions().Any(j => j.CloudVault is { OwnsInstallation: true } or { OwnsProfile: true }) &&
+            MessageBox.Show(this, "CloudVault도 종료하고 제거합니다. 올리거나 받는 중인 파일이 있으면 중단됩니다.\n\n전송이 끝났다면 확인을 눌러 주세요.", "해제 및 정리", MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
+        await CleanupAll();
+    }
     private async Task<bool> CleanupAll()
     {
         if (busy) return false;

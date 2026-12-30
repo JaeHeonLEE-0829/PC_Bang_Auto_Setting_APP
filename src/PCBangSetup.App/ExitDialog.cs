@@ -22,7 +22,7 @@ public sealed class ExitDialog : Window
         var cleanup = new Button { Content = "해제·정리하고 종료", Margin = new Thickness(0, 10, 0, 0) };
         cleanup.Click += (_, _) => { Choice = ExitChoice.Cleanup; DialogResult = true; };
         panel.Children.Add(cleanup);
-        panel.Children.Add(new TextBlock { Text = "해제·정리는 이번 전용 프로필의 로그인과 확장을 삭제합니다.", TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 10) });
+        panel.Children.Add(new TextBlock { Text = "해제·정리는 이번 전용 프로필의 로그인과 확장, 이번에 설치한 CloudVault와 그 로그인을 삭제합니다. CloudVault에서 전송 중인 파일은 중단됩니다.", TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 10) });
         panel.Children.Add(new Button { Content = "계속 사용", IsCancel = true });
         Content = panel;
         Loaded += (_, _) => preserve.Focus();
