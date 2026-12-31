@@ -16,15 +16,19 @@ public sealed class JournalStore(string root, byte[] authenticationKey, Action? 
 
     public void Save(SessionJournal journal)
     {
-        var folder = SessionPath(journal);
-        beforeRecord?.Invoke();
-        Directory.CreateDirectory(folder);
-        byte[] payload = JsonSerializer.SerializeToUtf8Bytes(journal);
-        byte[] mac = HMACSHA256.HashData(authenticationKey, payload);
-        var file = Path.Combine(folder, "journal.json");
-        var temp = file + ".tmp";
-        File.WriteAllBytes(temp, JsonSerializer.SerializeToUtf8Bytes(new SignedJournal(Convert.ToBase64String(payload), Convert.ToBase64String(mac))));
-        File.Move(temp, file, true);
+        // A login that waits for the user goes on beside CloudVault, and both write here. Collections change under the same lock.
+        lock (journal)
+        {
+            var folder = SessionPath(journal);
+            beforeRecord?.Invoke();
+            Directory.CreateDirectory(folder);
+            byte[] payload = JsonSerializer.SerializeToUtf8Bytes(journal);
+            byte[] mac = HMACSHA256.HashData(authenticationKey, payload);
+            var file = Path.Combine(folder, "journal.json");
+            var temp = file + ".tmp";
+            File.WriteAllBytes(temp, JsonSerializer.SerializeToUtf8Bytes(new SignedJournal(Convert.ToBase64String(payload), Convert.ToBase64String(mac))));
+            File.Move(temp, file, true);
+        }
     }
 
     public SessionJournal Load(string id)

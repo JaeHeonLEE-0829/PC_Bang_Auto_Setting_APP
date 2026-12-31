@@ -75,6 +75,12 @@ public sealed class CloudVaultSetup(CloudVaultPaths paths, CloudVaultSystem syst
             system.Traces.Keep(MenuBackup(downloadFolder));
             if (!mine.HidExplorerThumbnails && system.ExplorerThumbnailsShown)
             { mine.HidExplorerThumbnails = true; checkpoint(); system.ExplorerThumbnailsShown = false; }
+            if (!mine.AddedViewers && journal.BraveExecutable is { } browser && system.TypesWithoutProgram() is { Count: > 0 } types)
+            {
+                mine.AddedViewers = true; checkpoint();
+                system.Viewers.Add(types, browser, BrowserAutomation.Arguments(Path.Combine(Path.GetDirectoryName(downloadFolder)!, "Profile")));
+                log("이 PC에 열 프로그램이 없는 파일(" + string.Join(" ", types) + ")은 전용 Brave로 엽니다. 정리할 때 되돌립니다.");
+            }
         }
         progress("CloudVault를 미리보기가 모두 꺼진 상태로 켜고 있습니다.");
         system.StartWithoutPreviews();
@@ -295,6 +301,7 @@ public sealed class CloudVaultSetup(CloudVaultPaths paths, CloudVaultSystem syst
             RemoveIfEmpty(Path.GetDirectoryName(file)!); RemoveIfEmpty(Path.GetDirectoryName(Path.GetDirectoryName(file)!)!);
             return Task.CompletedTask;
         }, () => mine.OwnsRclone = false);
+        await Remove(mine.AddedViewers, "파일 연결 복구", () => { system.Viewers.Remove(); return Task.CompletedTask; }, () => mine.AddedViewers = false);
         await Remove(mine.HidExplorerThumbnails, "탐색기 썸네일 설정 복구", () => { system.ExplorerThumbnailsShown = true; return Task.CompletedTask; }, () => mine.HidExplorerThumbnails = false);
         await Remove(mine.Drive != null, "드라이브에서 연 파일의 기록 정리", () => { system.Traces.Forget(mine.Drive!, MenuBackup(downloadFolder), journal.CreatedUtc); return Task.CompletedTask; }, () => mine.Drive = null);
         await Remove(mine.OwnsWinFsp, "WinFsp 제거", () =>

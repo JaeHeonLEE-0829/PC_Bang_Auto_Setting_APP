@@ -13,7 +13,17 @@ public sealed class SetupCoordinator
     private BrowserAutomation? browser;
     private enum Continuation { Retry, Skip, ConfirmLogin, LoginDetected }
     private TaskCompletionSource<Continuation>? continuation;
+    private const int MostPhoneNotices = 3;
+    private readonly SemaphoreSlim keyboard = new(1, 1), attention = new(1, 1);
+    private readonly Func<string, CancellationToken, Task<bool>>? loginReady;
+    private readonly Func<VaultData, string, CancellationToken, Task<string?>>? tellPhone;
+    private readonly Func<TimeSpan> idle;
+    private Task login = Task.CompletedTask;
+    private int phoneNotices;
+    public TimeSpan PhoneAfter { get; init; } = TimeSpan.FromSeconds(30);
     public string? WaitingStepId { get; private set; }
+    /// <summary>The service itself asks for the user. Other waits can end by themselves within seconds, while a page changes.</summary>
+    public bool WaitingForCheck { get; private set; }
     private readonly Func<string, VaultData, bool, CancellationToken, Task>? stepRunner;
     private readonly Func<string, CancellationToken, Task<bool>>? loginProbe;
     private readonly Func<CancellationToken, Task>? loginCleanup;
@@ -23,14 +33,17 @@ public sealed class SetupCoordinator
     public event Action<bool>? WaitingChanged;
 
     public SetupCoordinator(JournalStore store, Func<string, VaultData, bool, CancellationToken, Task>? stepRunner = null,
-        Func<string, CancellationToken, Task<bool>>? loginProbe = null, Func<CancellationToken, Task>? loginCleanup = null, CloudVaultSetup? cloudVault = null)
-    { this.cloudVault = cloudVault ?? new CloudVaultSetup(CloudVaultPaths.Current, new CloudVaultSystem(CloudVaultPaths.Current), downloads, new GoogleDriveSignIn(OfficialDownloads.DefaultHttp)); this.store = store; this.stepRunner = stepRunner; this.loginProbe = loginProbe; this.loginCleanup = loginCleanup; anyDesk = new AnyDeskState(store); }
+        Func<string, CancellationToken, Task<bool>>? loginProbe = null, Func<CancellationToken, Task>? loginCleanup = null, CloudVaultSetup? cloudVault = null,
+        Func<string, CancellationToken, Task<bool>>? loginReady = null, Func<VaultData, string, CancellationToken, Task<string?>>? tellPhone = null, Func<TimeSpan>? idle = null)
+    { this.loginReady = loginReady; this.idle = idle ?? UserPresence.Idle; this.tellPhone = tellPhone ?? (stepRunner != null ? null : (vault, step, token) =>
+        PhoneNotice.Address(vault) == null ? Task.FromResult<string?>("자리를 비운 동안 휴대폰으로 알리려면 보관함에 CloudVault 연결과 네이버 아이디가 있어야 합니다.")
+            : NoticeAsync(vault, "피시방에서 확인이 필요합니다 · " + step, "피시방 세팅 앱이 ‘" + step + "’에서 직접 확인이 필요해 기다리고 있습니다. 자리에서 화면을 확인해 주세요.", token)); this.cloudVault = cloudVault ?? new CloudVaultSetup(CloudVaultPaths.Current, new CloudVaultSystem(CloudVaultPaths.Current), downloads, new GoogleDriveSignIn(OfficialDownloads.DefaultHttp)); this.store = store; this.stepRunner = stepRunner; this.loginProbe = loginProbe; this.loginCleanup = loginCleanup; anyDesk = new AnyDeskState(store); }
 
     public async Task RunAsync(VaultData vault, bool onlyFailed, CancellationToken token)
     {
         if (Journal == null || Journal.Cleaned)
         {
-            Journal = new SessionJournal(); store.Save(Journal);
+            Journal = new SessionJournal(); store.Save(Journal); phoneNotices = 0;
             browser = new BrowserAutomation(Journal, store, message => Logged?.Invoke(message));
         }
         // A vault may have been edited before an old session was resumed. An opaque
@@ -41,75 +54,134 @@ public sealed class SetupCoordinator
             Journal.AnyDeskConnectionRequested = false; Journal.AnyDeskRememberLoginApplied = false; Journal.AnyDeskRememberLoginRequested = false;
             Update("anydesk", StepState.Pending, "보관함의 변경된 AnyDesk 설정으로 연결을 준비합니다.");
         }
+        login = Task.CompletedTask;
         foreach (var step in SetupCatalog.Steps)
         {
             if (onlyFailed && Journal.Steps.GetValueOrDefault(step.Id) is StepState.Completed or StepState.UserConfirmed or StepState.Skipped) continue;
             if (token.IsCancellationRequested) break;
             if (step.Id is not "brave" and not "cloudvault" and not "anydesk" && Journal.Steps.GetValueOrDefault("brave") != StepState.Completed)
             { Update(step.Id, StepState.Failed, "Brave 준비 후 다시 시도해 주세요."); continue; }
-            try
-            {
-                while (true)
-                {
-                    bool resume = Journal.Steps.GetValueOrDefault(step.Id) == StepState.WaitingForUser;
-                    Update(step.Id, StepState.Running, resume ? "완료 여부를 다시 확인하고 있습니다." : "준비하고 있습니다.");
-                    try
-                    {
-                        await RunStepWithLoginScreenRecoveryAsync(step.Id, vault, resume, token);
-                        break;
-                    }
-                    catch (UserActionRequiredException ex)
-                    {
-                        AutomationDiagnostics.Append(store.SessionPath(Journal), Journal.BraveExecutable,
-                            step.Id is "google" or "naver" ? AutomationStage.LoginWait : SetupCatalog.Extensions.ContainsKey(step.Id) ? AutomationStage.Extension : AutomationStage.Setup,
-                            step.Id is "google" or "naver" ? BrowserRule.AccountEvidenceV1 : SetupCatalog.Extensions.ContainsKey(step.Id) ? BrowserRule.StoreAddV1 : BrowserRule.WorkflowV1,
-                            ex.Reason switch
-                            {
-                                UserActionReason.AmbiguousScreen => AutomationFailure.AmbiguousCandidates,
-                                UserActionReason.Challenge => AutomationFailure.Challenge,
-                                UserActionReason.AutomationBlocked => AutomationFailure.AutomationBlocked,
-                                UserActionReason.UnsafeTarget => AutomationFailure.UnsafeTarget,
-                                _ => AutomationFailure.UserActionRequired
-                            });
-                        continuation = new TaskCompletionSource<Continuation>(TaskCreationOptions.RunContinuationsAsynchronously);
-                        WaitingStepId = step.Id;
-                        Update(step.Id, StepState.WaitingForUser, ex.Message);
-                        WaitingChanged?.Invoke(true);
-                        Continuation choice;
-                        using var monitorStop = CancellationTokenSource.CreateLinkedTokenSource(token);
-                        var monitor = !continuation.Task.IsCompleted && (step.Id is "naver" or "google") && (stepRunner == null || loginProbe != null)
-                            ? MonitorLoginAsync(step.Id, continuation, ex.LoginInputPending, monitorStop.Token) : Task.CompletedTask;
-                        try { choice = await continuation.Task.WaitAsync(token); }
-                        finally
-                        {
-                            monitorStop.Cancel();
-                            try { await monitor; } catch (OperationCanceledException) { }
-                            continuation = null; WaitingStepId = null; WaitingChanged?.Invoke(false);
-                        }
-                        token.ThrowIfCancellationRequested();
-                        if (choice == Continuation.Skip) { Update(step.Id, StepState.Skipped, "사용자가 이 단계를 건너뛰었습니다."); break; }
-                        if (choice == Continuation.ConfirmLogin)
-                        { Update(step.Id, StepState.UserConfirmed, "사용자가 전용 Brave에서 로그인 완료를 직접 확인했습니다."); break; }
-                        if (choice == Continuation.LoginDetected)
-                        {
-                            Update(step.Id, StepState.Completed, "로그인 완료를 자동으로 확인했습니다.");
-                            await VerifiedLoginCleanup.RunAsync(ct => loginCleanup != null ? loginCleanup(ct)
-                                : stepRunner == null ? browser!.DismissPasswordSavePromptAsync(ct) : Task.CompletedTask,
-                                message => Logged?.Invoke(message), token);
-                            break;
-                        }
-                    }
-                }
-                if (Journal.Steps.GetValueOrDefault(step.Id) == StepState.Running) Update(step.Id, StepState.Completed, "준비 완료");
-            }
-            catch (OperationCanceledException) { Update(step.Id, StepState.Cancelled, "중단했습니다. 해제 및 정리로 임시 환경을 제거할 수 있습니다."); break; }
-            catch (Exception ex)
-            {
-                Update(step.Id, StepState.Failed, SafeMessage(ex));
-            }
+            var (stop, later) = await RunStepToEndAsync(step.Id, vault, null, step.Id == "google", token);
+            // Google asks for a person: CloudVault and AnyDesk do not have to wait for that answer.
+            if (later != null) login = RunStepToEndAsync(step.Id, vault, later, false, token);
+            if (stop) break;
         }
+        await login;
         Logged?.Invoke("세팅 처리가 끝났습니다. 각 항목의 완료·건너뜀·실패 상태를 확인해 주세요.");
     }
+
+    /// <summary>One step with everything the user has to answer in it. With <paramref name="mayGoOn"/> a check by the service comes back as Later instead.</summary>
+    private async Task<(bool Stop, UserActionRequiredException? Later)> RunStepToEndAsync(string id, VaultData vault, UserActionRequiredException? question, bool mayGoOn, CancellationToken token)
+    {
+        try
+        {
+            while (true)
+            {
+                if (question == null)
+                {
+                    // Everything but CloudVault types or clicks, so only one of those runs at a time.
+                    bool types = id != "cloudvault";
+                    if (types) await keyboard.WaitAsync(token);
+                    try
+                    {
+                        bool resume = Journal!.Steps.GetValueOrDefault(id) == StepState.WaitingForUser;
+                        Update(id, StepState.Running, resume ? "완료 여부를 다시 확인하고 있습니다." : "준비하고 있습니다.");
+                        await RunStepWithLoginScreenRecoveryAsync(id, vault, resume, token);
+                        break;
+                    }
+                    catch (UserActionRequiredException ex) { question = ex; Record(id, ex.Reason); }
+                    finally { if (types) keyboard.Release(); }
+                    if (mayGoOn && question.Reason is UserActionReason.Challenge or UserActionReason.AutomationBlocked)
+                        return (false, new UserActionRequiredException(question.Message + " 그동안 CloudVault와 AnyDesk는 계속 준비합니다.", question.LoginInputPending, question.Reason));
+                }
+                var choice = await AskUserAsync(id, vault, question, token);
+                question = null;
+                token.ThrowIfCancellationRequested();
+                if (choice == Continuation.Skip) { Update(id, StepState.Skipped, "사용자가 이 단계를 건너뛰었습니다."); break; }
+                if (choice == Continuation.ConfirmLogin)
+                { Update(id, StepState.UserConfirmed, "사용자가 전용 Brave에서 로그인 완료를 직접 확인했습니다."); break; }
+                if (choice == Continuation.LoginDetected)
+                {
+                    Update(id, StepState.Completed, "로그인 완료를 자동으로 확인했습니다.");
+                    await VerifiedLoginCleanup.RunAsync(ct => loginCleanup != null ? loginCleanup(ct)
+                        : stepRunner == null ? browser!.DismissPasswordSavePromptAsync(ct) : Task.CompletedTask,
+                        message => Logged?.Invoke(message), token);
+                    break;
+                }
+            }
+            if (Journal!.Steps.GetValueOrDefault(id) == StepState.Running) Update(id, StepState.Completed, "준비 완료");
+        }
+        catch (OperationCanceledException) { Update(id, StepState.Cancelled, "중단했습니다. 해제 및 정리로 임시 환경을 제거할 수 있습니다."); return (true, null); }
+        catch (Exception ex) { Update(id, StepState.Failed, SafeMessage(ex)); }
+        return (false, null);
+    }
+
+    private void Record(string id, UserActionReason reason) => AutomationDiagnostics.Append(store.SessionPath(Journal!), Journal!.BraveExecutable,
+        id is "google" or "naver" ? AutomationStage.LoginWait : SetupCatalog.Extensions.ContainsKey(id) ? AutomationStage.Extension : AutomationStage.Setup,
+        id is "google" or "naver" ? BrowserRule.AccountEvidenceV1 : SetupCatalog.Extensions.ContainsKey(id) ? BrowserRule.StoreAddV1 : BrowserRule.WorkflowV1,
+        reason switch
+        {
+            UserActionReason.AmbiguousScreen => AutomationFailure.AmbiguousCandidates,
+            UserActionReason.Challenge => AutomationFailure.Challenge,
+            UserActionReason.AutomationBlocked => AutomationFailure.AutomationBlocked,
+            UserActionReason.UnsafeTarget => AutomationFailure.UnsafeTarget,
+            _ => AutomationFailure.UserActionRequired
+        });
+
+    /// <summary>Waits for the user's answer to one question; a second question waits for its turn.</summary>
+    private async Task<Continuation> AskUserAsync(string id, VaultData vault, UserActionRequiredException question, CancellationToken token)
+    {
+        await attention.WaitAsync(token);
+        try
+        {
+            var pending = continuation = new TaskCompletionSource<Continuation>(TaskCreationOptions.RunContinuationsAsynchronously);
+            WaitingStepId = id; WaitingForCheck = question.Reason is UserActionReason.Challenge or UserActionReason.AutomationBlocked;
+            Update(id, StepState.WaitingForUser, question.Message);
+            WaitingChanged?.Invoke(true);
+            using var answered = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var monitor = !pending.Task.IsCompleted && (id is "naver" or "google") && (stepRunner == null || loginProbe != null)
+                ? MonitorLoginAsync(id, pending, question, answered.Token) : Task.CompletedTask;
+            var phone = TellPhoneAsync(id, vault, answered.Token);
+            var front = id is "naver" or "google" && stepRunner == null && browser != null ? browser.StayInFrontAsync(answered.Token) : Task.CompletedTask;
+            try { return await pending.Task.WaitAsync(token); }
+            finally
+            {
+                answered.Cancel();
+                try { await monitor; } catch (OperationCanceledException) { }
+                try { await phone; } catch (OperationCanceledException) { }
+                try { await front; } catch (OperationCanceledException) { }
+                continuation = null; WaitingStepId = null; WaitingChanged?.Invoke(false);
+            }
+        }
+        finally { attention.Release(); }
+    }
+
+    /// <summary>After <see cref="PhoneAfter"/>, and only while nobody uses this PC. At the seat the sound and the notice are enough.</summary>
+    private async Task TellPhoneAsync(string id, VaultData vault, CancellationToken token)
+    {
+        if (tellPhone == null || phoneNotices >= MostPhoneNotices) return;
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (waited.Elapsed < PhoneAfter || idle() < PhoneAfter) await Task.Delay(PhoneAfter < TimeSpan.FromSeconds(1) ? 20 : 1000, token);
+        phoneNotices++;
+        string name = SetupCatalog.Steps.First(step => step.Id == id).Name;
+        var problem = await tellPhone(vault, name, token);
+        Logged?.Invoke(problem ?? "자리를 비우신 것 같아 네이버 메일로도 알렸습니다.");
+    }
+
+    /// <summary>A notice the user asked for, to see whether it reaches the phone.</summary>
+    public Task<string?> TryPhoneAsync(VaultData vault, CancellationToken token) => NoticeAsync(vault, "피시방 세팅 알림 시험", "피시방 세팅 앱의 알림 시험입니다. 이 메일이 휴대폰에 떴다면 준비가 끝났습니다.", token);
+
+    private async Task<string?> NoticeAsync(VaultData vault, string title, string text, CancellationToken token)
+    {
+        var notice = new PhoneNotice(OfficialDownloads.DefaultHttp, new GoogleDriveSignIn(OfficialDownloads.DefaultHttp));
+        var problem = await notice.SendAsync(vault, title, text + " 함께 온 파일은 알림용 빈 파일이며 앱이 곧 지웁니다.", token);
+        // Google writes the mail when the file is shared; the file itself is not needed for long.
+        if (problem == null) _ = Task.Run(async () => { await Task.Delay(TimeSpan.FromSeconds(45)); await notice.RemoveAsync(vault, CancellationToken.None); });
+        return problem;
+    }
+
+    /// <summary>Shows the screen on which the user has to answer. False when that is the app's own window.</summary>
+    public bool ShowWaitingScreen() => WaitingStepId is { } id && id is not "cloudvault" and not "anydesk" && browser?.Show() == true;
 
     public void Continue(bool retry) => continuation?.TrySetResult(retry ? Continuation.Retry : Continuation.Skip);
 
@@ -152,21 +224,26 @@ public sealed class SetupCoordinator
         Logged?.Invoke("이전 전용 브라우저와 설치 상태를 이어갑니다.");
     }
 
-    private async Task MonitorLoginAsync(string id, TaskCompletionSource<Continuation> pending, bool loginInputPending, CancellationToken token)
+    private async Task MonitorLoginAsync(string id, TaskCompletionSource<Continuation> pending, UserActionRequiredException question, CancellationToken token)
     {
+        // Once the user has answered the service's check, the app enters what is still missing by itself. A refused browser is not tried again.
+        bool check = question.Reason == UserActionReason.Challenge && question.LoginInputPending, goOn = false;
+        var window = check ? TimeSpan.FromHours(1) : AuthenticationWaiter.AutomaticWindow;
         bool confirmed = await AuthenticationWaiter.WaitAsync(async probeToken =>
         {
             try
             {
+                if (check && (loginReady != null ? await loginReady(id, probeToken) : browser != null && await browser.ChallengePassedAsync(id == "google", probeToken)))
+                    return goOn = true;
                 return loginProbe != null ? await loginProbe(id, probeToken)
                     : await browser!.VerifyLoginAsync(id == "google", probeToken, allowFocus: false);
             }
             catch (Exception ex) when (ex is UserActionRequiredException or SetupException or System.Windows.Automation.ElementNotAvailableException or System.Runtime.InteropServices.COMException or InvalidOperationException)
             { return false; }
-        }, AuthenticationWaiter.AutomaticWindow, TimeSpan.FromSeconds(2), token);
-        if (confirmed) pending.TrySetResult(Continuation.LoginDetected);
+        }, window, TimeSpan.FromSeconds(check ? 1 : 2), token);
+        if (confirmed) pending.TrySetResult(goOn ? Continuation.Retry : Continuation.LoginDetected);
         else if (!token.IsCancellationRequested && WaitingStepId == id)
-            Update(id, StepState.WaitingForUser, loginInputPending
+            Update(id, StepState.WaitingForUser, question.LoginInputPending
                 ? "로그인 자동 입력이 아직 완료되지 않았습니다. 전용 Brave의 이메일·비밀번호 화면을 확인한 뒤 ‘다시 확인’을 눌러 주세요. 추가 인증 단계로 판정하지 않았습니다."
                 : "10분 동안 자동 확인했습니다. 인증을 계속 완료한 뒤 ‘다시 확인’을 누를 수 있습니다. 비밀번호 수정도 가능합니다.");
     }
@@ -257,7 +334,8 @@ public sealed class SetupCoordinator
 
     private void Update(string id, StepState state, string message)
     {
-        Journal!.Steps[id] = state; Journal.StepMessages[id] = message; store.Save(Journal);
+        lock (Journal!) { Journal.Steps[id] = state; Journal.StepMessages[id] = message; }
+        store.Save(Journal);
         Updated?.Invoke(new StepUpdate(id, state, message));
     }
 
@@ -311,6 +389,7 @@ public sealed class SetupCoordinator
         Func<string, CancellationToken, Task>? open = j.Steps.GetValueOrDefault("brave") != StepState.Completed || j.BraveExecutable == null ? null : async (url, ct) =>
         {
             browser ??= new BrowserAutomation(j, store, message => Logged?.Invoke(message));
+            await login.WaitAsync(ct); // The user is answering in that browser: no second page over the first.
             await browser.StartAsync(ct);
             using var process = ProcessTools.Start(j.BraveExecutable, "--user-data-dir=" + Path.Combine(store.SessionPath(j), "Profile"), url);
         };
@@ -339,7 +418,8 @@ public sealed class SetupCoordinator
         if (!j.AnyDeskSnapshotTaken) j.AnyDeskAdded = anyDeskTraces.Absent();
         anyDesk.Capture(j);
         using var process = ProcessTools.Start(executable);
-        j.Processes.Add(ProcessTools.Track(process)); store.Save(j);
+        lock (j) j.Processes.Add(ProcessTools.Track(process));
+        store.Save(j);
         await Task.Delay(2000, token);
         if (process.HasExited && !AnyDeskState.IsRunning()) throw new SetupException("AnyDesk 실행을 확인하지 못했습니다. 매장 실행 정책을 확인해 주세요.");
         await RequestAnyDeskAsync(executable, address, password, remember, token);

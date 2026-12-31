@@ -60,6 +60,14 @@ public static class BrowserSemanticRules
         };
     }
 
+    /// <summary>The field for the distorted letters by which a service checks that a person signs in. It is only recognised; the user answers it.</summary>
+    public static bool IsLetterCheck(SemanticControl c) => c.InDocument && c.Visible && !c.Password && c.Role is SemanticRole.Edit or SemanticRole.ComboBox &&
+        (c.Id == "ca" || Match(string.Join(" ", c.Name, c.Help, c.Label), "들리거나 표시된 텍스트|표시되거나 들리는 텍스트|hear or see|자동.?입력.?방지|보안.?문자|captcha"));
+
+    /// <summary>Google's page for a second factor, a passkey or a robot check. Only its password page is this app's to answer.</summary>
+    public static bool IsChallengeAddress(string address) => BrowserAutomation.IsTrustedAddress(address, "accounts.google.com") &&
+        Regex.IsMatch(new Uri(address).AbsolutePath, "/challenge/(?!pwd(/|$))", RegexOptions.IgnoreCase);
+
     public static AutomationFailure Obstacle(IEnumerable<string> labels)
     {
         bool challenge = false;

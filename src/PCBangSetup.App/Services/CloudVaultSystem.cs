@@ -85,6 +85,8 @@ public class CloudVaultSystem(CloudVaultPaths paths)
     public virtual bool DriveReady(string drive) => Directory.Exists(drive + "\\");
     public virtual bool ExplorerThumbnailsShown { get => ExplorerThumbnails.Shown; set => ExplorerThumbnails.Shown = value; }
     public virtual DriveTraces Traces => DriveTraces.Current;
+    public virtual List<string> TypesWithoutProgram() => Services.Viewers.Missing();
+    public virtual Viewers Viewers { get; } = new();
     /// <summary>The name of the installed app, and the one its first start sends notifications under.</summary>
     public virtual void ForgetNotifications() => ProgramTraces.ForgetNotifications("local.cloudvault", "electron.app.CloudVault");
 

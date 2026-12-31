@@ -66,7 +66,7 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
             { report?.Invoke("전용 Brave의 비밀번호 저장 안내를 미리 끄지 못했습니다. 안내가 나오면 저장하지 않고 닫습니다."); }
         using var process = ProcessTools.Start(journal.BraveExecutable!, [.. Arguments(Profile), BrowserSettingsRules.GoogleHome]);
-        journal.Processes.Add(ProcessTools.Track(process));
+        lock (journal) journal.Processes.Add(ProcessTools.Track(process));
         store.Save(journal);
         for (int i = 0; i < 60; i++)
         {
@@ -93,7 +93,7 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
             if (process?.MainWindowHandle is { } handle && handle != IntPtr.Zero)
             {
                 if (!journal.Processes.Any(p => p.Id == processInfo.Id && p.StartedUtcTicks == processInfo.StartedUtcTicks))
-                { journal.Processes.Add(processInfo); store.Save(journal); }
+                { lock (journal) journal.Processes.Add(processInfo); store.Save(journal); }
                 window = handle; return true;
             }
         }
@@ -481,7 +481,7 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
         const string key = "naver";
         int phase = journal.LoginPhases.GetValueOrDefault(key);
         if (phase >= 2) await EnsureServiceTabAsync(false, token);
-        await NaverLoginFlow.RunAsync(phase, updated => { journal.LoginPhases[key] = updated; checkpoint(); },
+        await NaverLoginFlow.RunAsync(phase, updated => { lock (journal) journal.LoginPhases[key] = updated; checkpoint(); },
             PrepareNaverLoginAsync,
             async (markSubmitted, ct) =>
             {
@@ -541,7 +541,7 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
     private async Task LoginGoogleAsync(Credentials credentials, Action checkpoint, CancellationToken token)
     {
         int phase = journal.LoginPhases.GetValueOrDefault("google");
-        void SavePhase(int updated) { phase = updated; journal.LoginPhases["google"] = updated; checkpoint(); }
+        void SavePhase(int updated) { phase = updated; lock (journal) journal.LoginPhases["google"] = updated; checkpoint(); }
         await GoogleLoginFlow.RunAsync(phase, SavePhase,
             ct => VerifyLoginAsync(true, ct, navigateToService: phase >= 2),
             async ct =>
@@ -610,16 +610,69 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
 
     private void CheckObstacle(bool google)
     {
-        if (!BrowserDetection.IsAuthenticationAddress(google, Address(false))) return;
-        var category = BrowserSemanticRules.Obstacle(Elements(Root(), ControlType.Text).Where(InDocument).Select(e => e.Current.Name));
+        var category = Obstacle(google, out bool letters);
         if (category == AutomationFailure.None) return;
         Diagnose(AutomationStage.LoginWait, BrowserRule.AccountEvidenceV1, category);
         throw new UserActionRequiredException(category == AutomationFailure.AutomationBlocked
             ? "서비스가 자동화 로그인을 차단했습니다. 전용 Brave에서 직접 로그인한 뒤 ‘다시 확인’을 눌러 주세요. 계정을 반복 제출하지 않습니다."
-            : "추가 인증 또는 캡차가 표시됐습니다. 전용 Brave에서 직접 완료한 뒤 ‘다시 확인’을 눌러 주세요.",
+            : letters
+                ? (google ? "Google이 " : "네이버가 ") + "사람인지 확인하는 문자를 표시했습니다. 전용 Brave에서 그림의 글자를 직접 입력하고 다음으로 넘겨 주세요. 그다음은 앱이 이어서 진행합니다."
+                : "추가 인증이 표시됐습니다. 전용 Brave 또는 휴대폰에서 직접 완료해 주세요. 완료되면 앱이 이어서 진행합니다.",
             loginInputPending: journal.LoginPhases.GetValueOrDefault(google ? "google" : "naver") < 2,
             reason: category == AutomationFailure.AutomationBlocked ? UserActionReason.AutomationBlocked : UserActionReason.Challenge);
     }
+
+    private AutomationFailure Obstacle(bool google, out bool letters)
+    {
+        letters = false; string address = Address(false);
+        if (!BrowserDetection.IsAuthenticationAddress(google, address)) return AutomationFailure.None;
+        var category = BrowserSemanticRules.Obstacle(Elements(Root(), ControlType.Text).Where(InDocument).Select(e => e.Current.Name));
+        if (category == AutomationFailure.AutomationBlocked) return category;
+        letters = new[] { ControlType.Edit, ControlType.ComboBox }.SelectMany(type => Elements(Root(), type)).Any(e => BrowserSemanticRules.IsLetterCheck(Describe(e)));
+        return letters || google && BrowserSemanticRules.IsChallengeAddress(address) ? AutomationFailure.Challenge : category;
+    }
+
+    /// <summary>The user has answered the service's check and the form now asks for what this app enters. Only before the password was sent.</summary>
+    public Task<bool> ChallengePassedAsync(bool google, CancellationToken token) => Task.Run(() =>
+    {
+        token.ThrowIfCancellationRequested();
+        int phase = journal.LoginPhases.GetValueOrDefault(google ? "google" : "naver");
+        if (phase >= 2 || !BrowserDetection.IsAuthenticationAddress(google, Address(false)) || Obstacle(google, out _) != AutomationFailure.None) return false;
+        bool user = FindInput(google, false) != null, password = FindInput(google, true) != null;
+        return google ? password || user && phase < 1 : user && password;
+    }, token);
+
+    /// <summary>Brings the dedicated browser to the front, when the user asks for it.</summary>
+    public bool Show()
+    {
+        if (!TryBindWindow()) return false;
+        if (Native.IsIconic(window)) Native.ShowWindow(window, 9);
+        return Native.SetForegroundWindow(window);
+    }
+
+    /// <summary>
+    /// While the user answers in the dedicated browser, windows that open because of this session go behind it again: an installer
+    /// hands the front to this app, CloudVault and AnyDesk open their own. A window the user clicked stays in front.
+    /// </summary>
+    public Task StayInFrontAsync(CancellationToken token) => Task.Run(async () =>
+    {
+        var returned = new Dictionary<string, int>(); bool front = false; var click = Stopwatch.StartNew(); bool clicked = false;
+        while (true)
+        {
+            if (Native.MousePressed()) { click.Restart(); clicked = true; }
+            var now = Native.GetForegroundWindow();
+            if (now != IntPtr.Zero && now == window) front = true;
+            else if (front && now != IntPtr.Zero)
+            {
+                string name = Native.ProcessOf(now);
+                bool ours = name == Path.GetFileNameWithoutExtension(Environment.ProcessPath) || name.StartsWith("CloudVault", StringComparison.OrdinalIgnoreCase) || name.StartsWith("AnyDesk", StringComparison.OrdinalIgnoreCase);
+                int count = returned.GetValueOrDefault(name);
+                front = ours && count < 3 && !(clicked && click.ElapsedMilliseconds < 600) && Native.SetForegroundWindow(window);
+                if (front) returned[name] = count + 1;
+            }
+            await Task.Delay(100, token);
+        }
+    }, token);
 
     private async Task<AutomationElement?> WaitForInputAsync(bool google, bool password, CancellationToken token)
     {
@@ -764,6 +817,17 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
         internal static Input Unicode(char value, bool up) => new() { Type = 1, Data = new Union { Keyboard = new Keyboard { Scan = value, Flags = 4u | (up ? 2u : 0u) } } };
         [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] internal static extern bool SetForegroundWindow(IntPtr window);
         [DllImport("user32.dll")] internal static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+        [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+        internal static bool MousePressed() => GetAsyncKeyState(1) != 0 | GetAsyncKeyState(2) != 0;
+        internal static string ProcessOf(IntPtr window)
+        {
+            _ = GetWindowThreadProcessId(window, out uint id);
+            try { using var process = Process.GetProcessById((int)id); return process.ProcessName; }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { return ""; }
+        }
+        [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] internal static extern bool IsIconic(IntPtr window);
+        [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] internal static extern bool ShowWindow(IntPtr window, int command);
         private delegate bool WindowVisitor(IntPtr window, IntPtr state);
         [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool EnumWindows(WindowVisitor visitor, IntPtr state);
         [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool IsWindowVisible(IntPtr window);

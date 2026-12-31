@@ -7,6 +7,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.Win32;
 using PCBangSetup.App.Services;
 using PCBangSetup.Core;
 
@@ -14,6 +15,7 @@ using PCBangSetup.Core;
 static class CloudVaultTests
 {
     private static void Check(bool value, [System.Runtime.CompilerServices.CallerLineNumber] int line = 0) { if (!value) throw new Exception("CloudVault assertion failed at line " + line); }
+    private static void Check(bool value, string what) { if (!value) throw new Exception("Assertion failed: " + what); }
     private static T Throws<T>(Action action) where T : Exception { try { action(); } catch (T ex) { return ex; } throw new Exception("Expected " + typeof(T).Name); }
     private static async Task<T> ThrowsAsync<T>(Func<Task> action) where T : Exception { try { await action(); } catch (T ex) { return ex; } throw new Exception("Expected " + typeof(T).Name); }
 
@@ -26,6 +28,7 @@ static class CloudVaultTests
         Vault = new() { ["type"] = "crypt", ["remote"] = "gdrive:vault", ["password"] = "synthetic-obscured-1", ["password2"] = "synthetic-obscured-2", ["filename_encryption"] = "standard" }
     };
 
+    private const string ViewerKey = @"Software\PCBangSetup.Tests.Viewers";
     private sealed class FakeSystem(CloudVaultPaths paths) : CloudVaultSystem(paths)
     {
         public Version? Version; public bool Running, RclonePresent, IgnoresSwitch, FailsUninstall, NoHiddenList;
@@ -38,6 +41,9 @@ static class CloudVaultTests
         public override string? FreeDrive() => Letter;
         public override bool DriveReady(string drive) => Running && !NoDrive && WinFsp && JsonNode.Parse(File.ReadAllText(Paths.Settings))!["autoMount"]?.GetValue<bool>() == true;
         public override bool ExplorerThumbnailsShown { get => Thumbnails; set => Thumbnails = value; }
+        public List<string> WithoutProgram { get; } = [];
+        public override List<string> TypesWithoutProgram() => WithoutProgram;
+        public override Viewers Viewers { get; } = new(ViewerKey + @"\Classes", ViewerKey + @"\Windows");
         public override DriveTraces Traces => new(Path.Combine(Paths.Roaming, "Recent"), @"Software\PCBangSetup.Tests\none");
         public List<string> Calls { get; } = [];
         public string? SettingsAtStart, ConfigAtStart;
@@ -347,6 +353,51 @@ static class CloudVaultTests
             }
             foreach (var answer in new[] { "{\"error\":\"invalid_client\"}", "{\"error\":\"backend_error\"}" })
             { var b = new Bench(area()); b.Net.TokenAnswer = answer; await ThrowsAsync<SetupException>(() => b.Prepare()); Check(!File.Exists(b.Paths.RcloneConfig) && b.System.Calls.Count == 0); }
+        });
+        asyncTest("Files without a program open in the dedicated Brave until the cleanup, and the PC's own programs stay", async () =>
+        {
+            Registry.CurrentUser.DeleteSubKeyTree(ViewerKey, false);
+            try
+            {
+                string? Of(string key, string? value = null) { using var opened = Registry.CurrentUser.OpenSubKey(ViewerKey + "\\" + key); return opened?.GetValue(value) as string; }
+                var b = new Bench(area()); b.Journal.BraveExecutable = @"C:\Session\Brave\brave.exe"; b.System.WithoutProgram.AddRange([".jpg", ".png"]);
+                using (var png = Registry.CurrentUser.CreateSubKey(ViewerKey + @"\Classes\.png")) png.SetValue(null, "Someone.Else");
+                using (var note = Registry.CurrentUser.CreateSubKey(ViewerKey + @"\Windows\Explorer\FileExts\.jpg\OpenWithProgids")) { note.SetValue("PCBangSetup.View", ""); note.SetValue("jpegfile", ""); }
+                await b.Prepare();
+                Check(b.Journal.CloudVault!.AddedViewers && Of(@"Classes\.jpg") == "PCBangSetup.View" && Of(@"Classes\.png") == "Someone.Else" && Of(@"Classes\.mp4") == null);
+                string command = Of(@"Classes\PCBangSetup.View\shell\open\command")!;
+                Check(command.StartsWith("\"C:\\Session\\Brave\\brave.exe\" \"--user-data-dir=") && command.Contains("Profile\"") && command.EndsWith(" --single-argument %1"), command);
+                Check((await b.Clean()).Count == 0 && !b.Journal.CloudVault.AddedViewers);
+                Check(Of(@"Classes\PCBangSetup.View\shell\open\command") == null && Of(@"Classes\.png") == "Someone.Else" && Of(@"Windows\Explorer\FileExts\.jpg\OpenWithProgids", "PCBangSetup.View") == null && Of(@"Windows\Explorer\FileExts\.jpg\OpenWithProgids", "jpegfile") == "");
+                using (var classes = Registry.CurrentUser.OpenSubKey(ViewerKey + @"\Classes")) Check(classes!.GetSubKeyNames().SequenceEqual([".png"]));
+                var none = new Bench(area()); none.Journal.BraveExecutable = "x"; await none.Prepare(); Check(!none.Journal.CloudVault!.AddedViewers);
+            }
+            finally { Registry.CurrentUser.DeleteSubKeyTree(ViewerKey, false); }
+        });
+        asyncTest("The phone notice goes to the user's own Naver address only, and its file is deleted again", async () =>
+        {
+            VaultData With(string naver, CloudVaultConnection? connection) => new() { Naver = new(naver, "synthetic"), CloudVault = connection };
+            foreach (var (id, address) in new[] { ("Synthetic-id", "synthetic-id@naver.com"), ("synthetic_1@naver.com", "synthetic_1@naver.com"), ("01012345678", null), ("someone@example.test", null), ("", null) })
+                Check(PhoneNotice.Address(With(id, Connection())) == address, id);
+            Check(PhoneNotice.Address(With("synthetic-id", null)) == null && PhoneNotice.Address(null) == null);
+
+            var asked = new List<string>(); bool refused = false;
+            var client = new HttpClient(new FakeHttpHandler(request =>
+            {
+                string url = request.RequestUri!.AbsoluteUri, body = request.Content?.ReadAsStringAsync().GetAwaiter().GetResult() ?? "";
+                if (url.StartsWith("https://oauth2.googleapis.com/")) return new(HttpStatusCode.OK) { Content = new StringContent("{\"access_token\":\"synthetic-access\"}") };
+                Check(url.StartsWith("https://www.googleapis.com/drive/v3/files") && request.Headers.Authorization!.ToString() == "Bearer synthetic-access");
+                asked.Add(request.Method + " " + request.RequestUri.AbsolutePath + " " + body);
+                if (url.Contains("/permissions") && refused) return new(HttpStatusCode.Forbidden) { Content = new StringContent("{}") };
+                return new(HttpStatusCode.OK) { Content = new StringContent(request.Method == HttpMethod.Get ? "{\"files\":[{\"id\":\"old1\"}]}" : request.Method == HttpMethod.Delete ? "" : "{\"id\":\"new1\"}") };
+            }));
+            var notice = new PhoneNotice(client, new GoogleDriveSignIn(client)); var vault = With("synthetic-id", Connection());
+            Check(await notice.SendAsync(vault, "title", "text", CancellationToken.None) == null);
+            Check(asked.Count == 4 && asked[0].StartsWith("GET /drive/v3/files ") && asked[1].StartsWith("DELETE /drive/v3/files/old1") && asked[2].Contains("pcbangNotice") &&
+                asked[3].StartsWith("POST /drive/v3/files/new1/permissions") && asked[3].Contains("\"synthetic-id@naver.com\"") && asked[3].Contains("\"reader\""), string.Join("|", asked));
+            asked.Clear(); await notice.RemoveAsync(vault, CancellationToken.None); Check(asked.Count == 2 && asked[1].StartsWith("DELETE"));
+            refused = true; Check((await notice.SendAsync(vault, "title", "text", CancellationToken.None))!.Contains("403"));
+            asked.Clear(); Check(await notice.SendAsync(With("01012345678", Connection()), "title", "text", CancellationToken.None) != null && asked.Count == 0);
         });
         asyncTest("An expired CloudVault sign-in is renewed through Google's page, answering only its own request", async () =>
         {

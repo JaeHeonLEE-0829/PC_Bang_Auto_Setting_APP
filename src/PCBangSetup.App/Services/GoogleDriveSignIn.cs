@@ -43,6 +43,17 @@ public sealed class GoogleDriveSignIn(HttpClient http, int port = GoogleDriveSig
         { return DriveSignInState.Unknown; }
     }
 
+    /// <summary>A short-lived access to the user's own Drive, or null when the sign-in in the vault no longer works.</summary>
+    public async Task<string?> AccessAsync(CloudVaultConnection connection, CancellationToken token)
+    {
+        using var answer = await PostAsync(new()
+        {
+            ["grant_type"] = "refresh_token", ["client_id"] = connection.ClientId,
+            ["client_secret"] = connection.ClientSecret, ["refresh_token"] = connection.RefreshToken
+        }, token);
+        return Text(answer.RootElement, "access_token") is { Length: > 0 } access ? access : null;
+    }
+
     /// <summary>Opens Google's own page with <paramref name="open"/> and waits until the user has allowed the access there.</summary>
     public async Task<CloudVaultConnection> SignInAsync(CloudVaultConnection connection, Func<string, CancellationToken, Task> open, TimeSpan limit, CancellationToken token)
     {

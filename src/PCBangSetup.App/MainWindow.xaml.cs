@@ -41,17 +41,53 @@ public partial class MainWindow : Window
         {
             Steps.First(s => s.Id == update.Id).Set(update.State, update.Message);
             RefreshProgress();
-            if (update.State is StepState.WaitingForUser or StepState.Failed) { System.Media.SystemSounds.Asterisk.Play(); AppendLog(update.Message); }
+            if (update.State == StepState.Failed) System.Media.SystemSounds.Asterisk.Play();
+            if (update.State is StepState.WaitingForUser or StepState.Failed) AppendLog(update.Message);
         });
         coordinator.Logged += message => Dispatcher.Invoke(() => AppendLog(message));
         coordinator.WaitingChanged += waiting => Dispatcher.Invoke(() =>
         {
             WaitPanel.Visibility = waiting ? Visibility.Visible : Visibility.Collapsed;
             ConfirmLoginButton.Visibility = waiting && coordinator.WaitingStepId is "naver" or "google" ? Visibility.Visible : Visibility.Collapsed;
+            callLater.Stop(); callAgain.Stop();
+            if (!waiting) { AttentionWindow.Flash(this, false); attention?.Hide(); }
+            else if (coordinator.WaitingForCheck) CallUser();
+            else callLater.Start();
             RefreshButtons();
         });
+        callLater.Tick += (_, _) => { callLater.Stop(); CallUser(); };
+        callAgain.Tick += (_, _) => { callAgain.Stop(); if (UserPresence.Idle() >= TimeSpan.FromSeconds(10)) System.Media.SystemSounds.Exclamation.Play(); };
         Loaded += OnLoaded;
-        Closed += (_, _) => { progressOverlay?.Close(); progressOverlay = null; };
+        Closed += (_, _) => { progressOverlay?.Close(); progressOverlay = null; callLater.Stop(); callAgain.Stop(); attention?.Close(); attention = null; };
+    }
+
+    private AttentionWindow? attention;
+    private readonly System.Windows.Threading.DispatcherTimer callLater = new() { Interval = TimeSpan.FromSeconds(5) }, callAgain = new() { Interval = TimeSpan.FromSeconds(20) };
+
+    /// <summary>A sound, a notice above every window and a flashing taskbar button; one more sound later, then the phone (see SetupCoordinator).</summary>
+    private void CallUser()
+    {
+        if (coordinator.WaitingStepId is not { } id) return;
+        AttentionWindow.Flash(this, true);
+        System.Media.SystemSounds.Exclamation.Play(); callAgain.Start();
+        attention ??= new AttentionWindow(() =>
+        {
+            if (coordinator.ShowWaitingScreen()) return;
+            if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+            Activate();
+        });
+        var row = Steps.First(s => s.Id == id);
+        attention.Tell(row.Name + " · 직접 확인이 필요합니다", row.Message);
+        attention.Show();
+    }
+
+    private async void TryPhone(object sender, RoutedEventArgs e)
+    {
+        if (busy || vault == null) return;
+        SetBusy(true); string? problem;
+        try { problem = await coordinator.TryPhoneAsync(vault, CancellationToken.None); }
+        finally { SetBusy(false); }
+        MessageBox.Show(this, problem ?? "보관함의 네이버 아이디로 시험 메일을 보냈습니다.\n\n1분 안에 휴대폰에 알림이 뜨는지 확인해 주세요. 메일은 왔는데 알림이 없으면 네이버 앱(또는 네이버 메일 앱)의 알림 설정에서 메일을 켜 주세요. 메일이 없으면 스팸메일함을 확인해 주세요.", "휴대폰 알림 시험");
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
@@ -154,6 +190,7 @@ public partial class MainWindow : Window
         OpenVaultButton.IsEnabled = NewVaultButton.IsEnabled = !busy && !active;
         ExportButton.IsEnabled = !busy && encryptedVault != null;
         LockButton.IsEnabled = !busy && vault != null && !active;
+        PhoneButton.IsEnabled = !busy && PhoneNotice.Address(vault) != null;
         EditVaultButton.IsEnabled = vault != null && (!busy || coordinator.WaitingStepId != null);
         ResumeButton.IsEnabled = !busy && vault != null && !active && recovered.Count == 1;
         UsbButton.IsEnabled = !busy;

@@ -51,7 +51,7 @@ static class FullCycleProbe
             var errors = await coordinator.CleanupAsync([journal]); result["cleanupSeconds"] = Math.Round(cleanup.Elapsed.TotalSeconds, 1);
             foreach (var error in errors) Note("LEFT: " + error);
             Expect("cleanupComplete", errors.Count == 0);
-            Expect("lateFileSent", Directory.Exists(Cloud) && Directory.EnumerateFiles(Path.Combine(Cloud, "vault")).Count() == 2);
+            Expect("lateFileSent", Directory.Exists(Cloud) && Directory.EnumerateFiles(Path.Combine(Cloud, "vault")).Count() == 3);
             Expect("driverGone", !WinFsp.Present); Expect("thumbnailsBack", ExplorerThumbnails.Shown); Expect("recentForgotten", !Recent().Any());
             if (Directory.Exists(Cloud)) Directory.Delete(Cloud, true);
             Expect("recordsForgotten", AppTraces.ForgetRecords(root, store) && !Directory.Exists(root));
@@ -80,7 +80,7 @@ static class FullCycleProbe
             await TryDriveAsync(paths, system, setup, journal, Expect, Note);
             var log = Path.Combine(paths.Profile, "logs", "app.log"); if (File.Exists(log)) File.Copy(log, report + ".app.log", true);
             foreach (var error in await setup.CleanupAsync(journal, downloads, Note, () => { })) { failures++; Note("LEFT: " + error); }
-            Expect("lateFileSent", Directory.Exists(Cloud) && Directory.EnumerateFiles(Path.Combine(Cloud, "vault")).Count() == 2);
+            Expect("lateFileSent", Directory.Exists(Cloud) && Directory.EnumerateFiles(Path.Combine(Cloud, "vault")).Count() == 3);
             Expect("driverGone", !WinFsp.Present); Expect("thumbnailsBack", ExplorerThumbnails.Shown); Expect("recentForgotten", !Recent().Any());
         }
         catch (Exception ex) { failures++; Note("FAILED: " + ex); }
@@ -105,8 +105,18 @@ static class FullCycleProbe
         string file = drive + "\\drive note.txt"; await File.WriteAllTextAsync(file, "synthetic");
         using (var opened = Process.Start(new ProcessStartInfo(file) { UseShellExecute = true })) { await Task.Delay(4000); expect("fileOpens", opened is { HasExited: false }); opened?.Kill(); }
         expect("recentNoted", Recent().Any());
+        string picture = drive + "\\picture note.png";
+        await File.WriteAllBytesAsync(picture, Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="));
+        note("types without a program: " + string.Join(" ", Viewers.Missing()) + ", entered: " + journal.CloudVault.AddedViewers);
+        if (journal.CloudVault.AddedViewers)
+        {
+            using (Process.Start(new ProcessStartInfo(picture) { UseShellExecute = true })) { }
+            static bool Shown() => Process.GetProcessesByName("brave").Any(p => { using (p) return p.MainWindowTitle.Contains("picture note.png"); });
+            clock.Restart(); while (!Shown() && clock.Elapsed.TotalSeconds < 15) await Task.Delay(300);
+            expect("pictureOpensInBrave", Shown());
+        }
         clock.Restart(); while (setup.WaitingFiles() > 0 && clock.Elapsed.TotalSeconds < 40) await Task.Delay(500);
-        expect("fileSent", setup.WaitingFiles() == 0 && Directory.EnumerateFiles(Path.Combine(Cloud, "vault")).Count() == 1);
+        expect("fileSent", setup.WaitingFiles() == 0 && Directory.EnumerateFiles(Path.Combine(Cloud, "vault")).Count() == 2);
         // This one is still on its way when the cleanup begins.
         await File.WriteAllBytesAsync(drive + "\\drive note 2.bin", new byte[3_000_000]); expect("fileWaits", setup.WaitingFiles() == 1);
     }
