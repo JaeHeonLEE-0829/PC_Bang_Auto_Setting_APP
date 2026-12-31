@@ -14,10 +14,12 @@ namespace PCBangSetup.App.Services;
 /// </summary>
 public sealed class CloudVaultSetup(CloudVaultPaths paths, CloudVaultSystem system, OfficialDownloads downloads, GoogleDriveSignIn signIn)
 {
-    /// <summary>The first version with the thumbnail switch and --previews-off.</summary>
-    public static readonly Version MinimumVersion = new(13, 32, 0);
+    /// <summary>The first version that shares its hidden list between PCs and shows no name of the vault before it has it.</summary>
+    public static readonly Version MinimumVersion = new(13, 33, 0);
+    public string InstallFolder => paths.InstallFolder;
     public TimeSpan SignInLimit { get; init; } = TimeSpan.FromMinutes(5);
     public TimeSpan StartLimit { get; init; } = TimeSpan.FromSeconds(40);
+    public TimeSpan HiddenListLimit { get; init; } = TimeSpan.FromSeconds(20);
 
     public async Task PrepareAsync(SessionJournal journal, CloudVaultConnection wanted, string downloadFolder, Func<string, CancellationToken, Task>? openInBrowser,
         Action<string> progress, Action<string> log, Action checkpoint, CancellationToken token)
@@ -70,6 +72,13 @@ public sealed class CloudVaultSetup(CloudVaultPaths paths, CloudVaultSystem syst
             await Task.Delay(200, token);
         }
         log("CloudVault를 켰습니다. 썸네일·폴더 안 미리보기·마우스 미리보기가 모두 꺼진 것을 확인했습니다.");
+
+        // Not a reason to stop: until the list is here CloudVault itself shows nothing of the vault.
+        progress("CloudVault가 숨긴 목록을 받고 있습니다.");
+        until = DateTime.UtcNow + HiddenListLimit;
+        while (!HiddenListTaken() && DateTime.UtcNow < until) await Task.Delay(200, token);
+        log(HiddenListTaken() ? "숨긴 목록을 받았습니다. 집에서 숨긴 파일은 이 PC에서도 보이지 않습니다."
+            : "숨긴 목록을 아직 받지 못했습니다. 받을 때까지 CloudVault가 보관함의 파일 이름을 보여 주지 않습니다.");
     }
 
     /// <summary>The connection with a Google sign-in that works: the one on this PC, the vault's, or a new one the user grants in the dedicated Brave.</summary>
@@ -152,10 +161,14 @@ public sealed class CloudVaultSetup(CloudVaultPaths paths, CloudVaultSystem syst
 
     public bool PreviewsOff() => ReadSettings()?["ui"] is JsonObject ui && Flag(ui, "thumbnails") == false && Flag(ui, "folderPreviews") == false && Value<string>(ui, "preview") == "off";
 
-    private JsonObject? ReadSettings()
+    public bool HiddenListTaken() => Flag(ReadJson(paths.HiddenSync), "synced") == true;
+
+    private JsonObject? ReadSettings() => ReadJson(paths.Settings);
+
+    private static JsonObject? ReadJson(string file)
     {
         // CloudVault may be replacing the file at this moment: no answer then, and the caller looks again.
-        try { return File.Exists(paths.Settings) ? JsonNode.Parse(CloudVaultConnection.ReadSmall(paths.Settings)) as JsonObject : null; }
+        try { return File.Exists(file) ? JsonNode.Parse(CloudVaultConnection.ReadSmall(file)) as JsonObject : null; }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException or InvalidDataException) { return null; }
     }
 
@@ -188,13 +201,15 @@ public sealed class CloudVaultSetup(CloudVaultPaths paths, CloudVaultSystem syst
         }
         // The sign-in goes first, whatever happens to the rest.
         await Remove(mine.OwnsRcloneConfig, "CloudVault 로그인 정보 삭제", () => { DeleteConfig(); return Task.CompletedTask; }, () => mine.OwnsRcloneConfig = false);
-        await Remove(mine.OwnsProfile, "CloudVault 설정 삭제", () => DeleteTreeAsync(paths.Roaming, "cloudvault"), () => mine.OwnsProfile = false);
-        await Remove(mine.OwnsCache, "CloudVault 임시 파일 삭제", () => DeleteTreeAsync(paths.Local, "rclone"), () => mine.OwnsCache = false);
+        await Remove(mine.OwnsProfile, "CloudVault 설정 삭제", () => PathSafety.DeleteTreeAsync(paths.Roaming, "cloudvault"), () => mine.OwnsProfile = false);
+        await Remove(mine.OwnsCache, "CloudVault 임시 파일 삭제", () => PathSafety.DeleteTreeAsync(paths.Local, "rclone"), () => mine.OwnsCache = false);
         await Remove(mine.OwnsInstallation, "CloudVault 제거", async () =>
         {
             if (File.Exists(paths.Uninstaller)) await system.UninstallAsync();
-            await DeleteTreeAsync(paths.Local, "Programs\\CloudVault");
-            await DeleteTreeAsync(paths.Local, "cloudvault-updater");
+            await PathSafety.DeleteTreeAsync(paths.Local, "Programs\\CloudVault");
+            RemoveIfEmpty(Path.Combine(paths.Local, "Programs"));
+            await PathSafety.DeleteTreeAsync(paths.Local, "cloudvault-updater");
+            ProgramTraces.ForgetSearchIcon(paths.Local, "local_cloudvault");
             // The Explorer menu's file, which Explorer may still have open; nothing of the user's is in it.
             try { PathSafety.DeleteTree(paths.Local, "CloudVault"); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { log("탐색기가 쓰고 있는 CloudVault 메뉴 파일 하나가 남았습니다: " + Path.Combine(paths.Local, "CloudVault")); }
@@ -229,14 +244,6 @@ public sealed class CloudVaultSetup(CloudVaultPaths paths, CloudVaultSystem syst
         foreach (var file in Directory.EnumerateFiles(folder, "rclone.conf*").Where(f => Regex.IsMatch(Path.GetFileName(f), @"^rclone\.conf(\.old)?\d*(\.pcbang\.tmp)?$", RegexOptions.IgnoreCase)).ToArray())
             File.Delete(file);
         RemoveIfEmpty(folder);
-    }
-
-    private static async Task DeleteTreeAsync(string root, string relative)
-    {
-        // A process that has just ended may hold its files for a moment.
-        for (int attempt = 0; ; attempt++)
-            try { PathSafety.DeleteTree(root, relative); return; }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && attempt < 8) { await Task.Delay(400); }
     }
 
     private static void RemoveIfEmpty(string folder)

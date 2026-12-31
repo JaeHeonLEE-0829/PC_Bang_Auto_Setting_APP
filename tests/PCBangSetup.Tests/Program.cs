@@ -12,6 +12,8 @@ if (args.Length == 2 && args[0] == "--probe-progress-overlay") return await Prog
 // Installs and removes the real CloudVault: for an empty Windows Sandbox, refused on a PC that has one.
 if (args.Length == 2 && args[0] == "--probe-cloudvault-step") return await CloudVaultProbe.RunAsync(args[1]);
 
+if (args.Length == 2 && args[0] == "--probe-full-cycle") return await FullCycleProbe.RunAsync(args[1]);
+
 if (args.Length == 1 && args[0] == "--probe-semantic-v16") return await SemanticBrowserProbe.RunAsync();
 if (args.Length == 2 && args[0] == "--cleanup-semantic-probe") return await SemanticBrowserProbe.CleanupAsync(args[1]);
 
@@ -1076,7 +1078,94 @@ Test("DPAPI protects the local journal key and snapshot payloads", () =>
 {
     var bytes = RandomNumberGenerator.GetBytes(32); var protectedBytes = WindowsSecurity.Protect(bytes);
     Check(!bytes.SequenceEqual(protectedBytes) && WindowsSecurity.Unprotect(protectedBytes).SequenceEqual(bytes));
-    var area = Area(); Check(WindowsSecurity.JournalKey(area).SequenceEqual(WindowsSecurity.JournalKey(area)));
+    var area = Path.Combine(Area(), "PCBangSetup"); var key = WindowsSecurity.JournalKey(area);
+    Check(key.Length == 32 && !Directory.Exists(area)); // Opening the app writes nothing.
+    WindowsSecurity.KeepJournalKey(area, key); Check(WindowsSecurity.JournalKey(area).SequenceEqual(key));
+    WindowsSecurity.KeepJournalKey(area, RandomNumberGenerator.GetBytes(32)); Check(WindowsSecurity.JournalKey(area).SequenceEqual(key));
+});
+Test("A finished session leaves no record, no key and no folder; a new one can follow", () =>
+{
+    var data = Path.Combine(Area(), "PCBangSetup"); var key = WindowsSecurity.JournalKey(data);
+    var records = new JournalStore(Path.Combine(data, "Sessions"), key, () => WindowsSecurity.KeepJournalKey(data, key));
+    Check(AppTraces.ForgetRecords(data, records) && !Directory.Exists(data));
+    for (int round = 0; round < 2; round++)
+    {
+        var session = new SessionJournal(); records.Save(session);
+        Check(File.Exists(Path.Combine(data, "journal.key")) && WindowsSecurity.JournalKey(data).SequenceEqual(key));
+        Check(!AppTraces.ForgetRecords(data, records) && records.Load(session.Id).Id == session.Id && File.Exists(Path.Combine(data, "journal.key")));
+        session.Cleaned = true; records.Save(session);
+        Check(AppTraces.ForgetRecords(data, records) && !Directory.Exists(data));
+    }
+});
+Test("An open or unreadable record keeps every record and the key", () =>
+{
+    var data = Path.Combine(Area(), "PCBangSetup"); var key = WindowsSecurity.JournalKey(data);
+    var records = new JournalStore(Path.Combine(data, "Sessions"), key, () => WindowsSecurity.KeepJournalKey(data, key));
+    var finished = new SessionJournal { Cleaned = true }; records.Save(finished);
+    var broken = new SessionJournal { Cleaned = true }; records.Save(broken);
+    File.WriteAllText(Path.Combine(records.SessionPath(broken), "journal.json"), "{}");
+    Check(!AppTraces.ForgetRecords(data, records) && File.Exists(Path.Combine(data, "journal.key")) && records.Load(finished.Id).Cleaned);
+    Check(Directory.Exists(records.SessionPath(broken)));
+});
+Test("Files that are not the app's own stay in its folder", () =>
+{
+    var data = Path.Combine(Area(), "PCBangSetup"); var key = WindowsSecurity.JournalKey(data);
+    var records = new JournalStore(Path.Combine(data, "Sessions"), key, () => WindowsSecurity.KeepJournalKey(data, key));
+    records.Save(new SessionJournal { Cleaned = true });
+    File.WriteAllText(Path.Combine(data, "mine.txt"), "x"); Directory.CreateDirectory(Path.Combine(records.Root, "mine")); File.WriteAllText(Path.Combine(records.Root, "mine", "a.txt"), "x");
+    Check(AppTraces.ForgetRecords(data, records) && File.Exists(Path.Combine(data, "mine.txt")) && File.Exists(Path.Combine(records.Root, "mine", "a.txt")));
+    Check(!File.Exists(Path.Combine(data, "journal.key")));
+});
+Test("Only the folder this exe unpacked itself to is recognised", () =>
+{
+    var temp = Area();
+    Check(AppTraces.UnpackedFolder([@"C:\Windows\System32\kernel32.dll", Path.Combine(temp, ".net", "PCBangSetup", "a1b2", "wpfgfx_cor3.dll")], temp) == Path.Combine(temp, ".net", "PCBangSetup"));
+    foreach (var other in new[] { @"C:\Windows\System32\kernel32.dll", Path.Combine(temp, "PCBangSetup", "a1b2", "x.dll"), Path.Combine(temp, ".net", "x.dll"), Path.Combine(temp, ".net", "PCBangSetup", "x.dll"),
+        Path.Combine(temp, ".network", "PCBangSetup", "a1b2", "x.dll"), Path.Combine(temp, ".net", "PCBangSetup", "a1b2", "sub", "x.dll") })
+        Check(AppTraces.UnpackedFolder([other], temp) == null, other);
+});
+AsyncTest("The unpacked folder goes once its files are released, and stays whole until then", async () =>
+{
+    var parent = Path.Combine(Area(), "한글 & (1)", ".net"); var folder = Path.Combine(parent, "PCBangSetup"); var build = Path.Combine(folder, "a1b2");
+    Directory.CreateDirectory(build); string used = Path.Combine(build, "used.dll"), idle = Path.Combine(build, "idle.dll"); File.WriteAllText(used, "x"); File.WriteAllText(idle, "x");
+    using (new FileStream(used, FileMode.Open, FileAccess.Read, FileShare.Read))
+    {
+        using var remover = AppTraces.RemoveAfterRelease(folder)!; await Task.Delay(1500);
+        Check(File.Exists(used) && File.Exists(idle) && !remover.HasExited);
+    }
+    for (int i = 0; i < 60 && Directory.Exists(parent); i++) await Task.Delay(100);
+    Check(!Directory.Exists(parent));
+});
+Test("The dedicated profile never offers to save a password and keeps its other settings", () =>
+{
+    var profile = Area(); BrowserPreferences.TurnOffPasswordSaving(profile);
+    var file = Path.Combine(profile, "Default", "Preferences"); var written = JsonNode.Parse(File.ReadAllText(file))!;
+    Check(!written["credentials_enable_service"]!.GetValue<bool>() && !written["credentials_enable_autosignin"]!.GetValue<bool>());
+    File.WriteAllText(file, "{\"credentials_enable_service\":true,\"homepage\":\"https://www.google.com/\",\"profile\":{\"name\":\"치지직\"}}"); BrowserPreferences.TurnOffPasswordSaving(profile);
+    written = JsonNode.Parse(File.ReadAllText(file))!;
+    Check(!written["credentials_enable_service"]!.GetValue<bool>() && written["homepage"]!.GetValue<string>() == "https://www.google.com/" && written["profile"]!["name"]!.GetValue<string>() == "치지직");
+    Check(Directory.GetFiles(Path.Combine(profile, "Default")).Length == 1);
+    File.WriteAllText(file, "[1]"); BrowserPreferences.TurnOffPasswordSaving(profile); Check(File.ReadAllText(file) == "[1]");
+    File.WriteAllText(file, "{broken"); Throws<System.Text.Json.JsonException>(() => BrowserPreferences.TurnOffPasswordSaving(profile)); Check(File.ReadAllText(file) == "{broken");
+});
+Test("Only the notice of an added extension is closed by itself", () =>
+{
+    foreach (var title in new[] { "Decibel Limiter이(가) Brave에 추가됨", "오토 치지직이(가) Brave에 추가됨", "Picture-in-Picture Extension (by Google)이(가) Brave에 추가됨", "Decibel Limiter has been added to Brave", "Decibel Limiter added to Chrome" })
+        Check(BrowserDetection.IsExtensionAddedNotice(title), title);
+    foreach (var title in new[] { "", "비밀번호를 저장하시겠습니까?", "\"Decibel Limiter\"을(를) 추가하시겠습니까?", "Windows 보안", "패스키 사용", "치지직 - CHZZK - Brave", "Brave에 추가됨" })
+        Check(!BrowserDetection.IsExtensionAddedNotice(title), title);
+    Check(BrowserDetection.IsCloseButton("닫기") && BrowserDetection.IsCloseButton("Close") && !BrowserDetection.IsCloseButton("취소") && !BrowserDetection.IsCloseButton("단축키 관리"));
+});
+Test("CHZZK's nameless account button is made up for by the studio link of signed-in visitors", () =>
+{
+    const string page = "https://chzzk.naver.com/";
+    BrowserControl[] common = [new("오늘 하루 보지 않기"), new("닫기"), new("메뉴 확장"), new("치지직"), new("검색"), new("연말결산"), new("게임"), new("e스포츠"), new("스포츠"), new("엔터+"), new("치즈팜"), new("")];
+    Check(BrowserDetection.HasLoginEvidence(false, page, [.. common, new("스튜디오")]));
+    Check(!BrowserDetection.HasLoginEvidence(false, page, common) && !BrowserDetection.HasLoginEvidence(false, page, [.. common, new("로그인")]));
+    Check(!BrowserDetection.HasLoginEvidence(false, page, [.. common, new("스튜디오"), new("로그인")]) && !BrowserDetection.HasLoginEvidence(true, "https://www.youtube.com/", [new("스튜디오")]));
+    // The second proof, after this session's own submission.
+    Check(BrowserDetection.ShowsNoSignIn(false, page, common) && !BrowserDetection.ShowsNoSignIn(false, page, [.. common, new("로그인")]));
+    Check(!BrowserDetection.ShowsNoSignIn(false, page, common[..5]) && !BrowserDetection.ShowsNoSignIn(false, "https://nid.naver.com/", common) && !BrowserDetection.ShowsNoSignIn(true, "https://accounts.google.com/", common));
 });
 Test("Unsigned downloads cannot be launched as official installers", () =>
 {
@@ -1103,10 +1192,102 @@ AsyncTest("An unexpected download redirect is rejected", async () =>
 AsyncTest("Tampered Brave release metadata cannot supply a third-party executable", async () =>
 {
     var folder = Area(); using var http = new HttpClient(new FakeHttpHandler(request => new HttpResponseMessage(HttpStatusCode.OK)
-    { RequestMessage = request, Content = new StringContent("{\"assets\":[{\"name\":\"BraveBrowserStandaloneSilentSetup.exe.sha256\",\"browser_download_url\":\"https://attacker.example.test/hash\"}]}") }));
+    { RequestMessage = request, Content = new StringContent("{\"assets\":[{\"name\":\"brave-v1.2.3-win32-x64.zip\",\"browser_download_url\":\"https://attacker.example.test/brave.zip\",\"digest\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\"}]}") }));
     bool blocked = false;
     try { await new OfficialDownloads(http).BraveAsync(folder, _ => { }, CancellationToken.None); } catch (SetupException) { blocked = true; }
     Check(blocked && Directory.GetFiles(folder).Length == 0);
+});
+AsyncTest("Brave comes as its own ZIP, not as another edition, its symbols or an installer", async () =>
+{
+    var folder = Area(); byte[] archive = [80, 75, 5, 6]; string hash = "sha256:" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(archive)).ToLowerInvariant();
+    string Entry(string name) => $"{{\"name\":\"{name}\",\"browser_download_url\":\"https://github.com/brave/brave-browser/releases/download/v1.2.3/{name}\",\"digest\":\"{hash}\"}}";
+    var names = new[] { "brave-origin-v1.2.3-win32-x64.zip", "brave-v1.2.3-win32-x64-symbols.zip", "brave-v1.2.3-win32-arm64.zip", "brave-v1.2.3-win32-x64.zip", "brave-v1.2.3-win32-x64.zip.sha256", "BraveBrowserStandaloneSilentSetup.exe" };
+    using var http = new HttpClient(new FakeHttpHandler(request => new HttpResponseMessage(HttpStatusCode.OK)
+    { RequestMessage = request, Content = request.RequestUri!.Host == "api.github.com" ? new StringContent("{\"assets\":[" + string.Join(',', names.Select(Entry)) + "]}") : new ByteArrayContent(archive) }));
+    var file = await new OfficialDownloads(http).BraveAsync(folder, _ => { }, CancellationToken.None);
+    Check(Path.GetFileName(file) == "brave-v1.2.3-win32-x64.zip" && File.ReadAllBytes(file).SequenceEqual(archive));
+});
+AsyncTest("The app finds a newer release of itself and nothing else", async () =>
+{
+    string answer = ""; HttpMethod? method = null;
+    using var http = new HttpClient(new FakeHttpHandler(request => { method = request.Method; return new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = new HttpRequestMessage(HttpMethod.Head, answer), Content = new ByteArrayContent([]) }; }));
+    async Task<string?> Newer(string url, string current) { answer = url; return (await new AppUpdate(@"X:\PCBangSetup.exe", Version.Parse(current), new OfficialDownloads(http)).NewerAsync(CancellationToken.None))?.ToString(); }
+    const string tag = "https://github.com/JaeHeonLEE-0829/PC_Bang_Auto_Setting_APP/releases/tag/";
+    Check(await Newer(tag + "v1.0.19", "1.0.18") == "1.0.19" && method == HttpMethod.Head); Check(await Newer(tag + "v1.0.100", "1.0.18") == "1.0.100");
+    Check(await Newer(tag + "v1.0.18", "1.0.18") == null); Check(await Newer(tag + "v1.0.9", "1.0.18") == null);
+    Check(await Newer("https://github.com/JaeHeonLEE-0829/PC_Bang_Auto_Setting_APP/releases", "1.0.18") == null); Check(await Newer("https://attacker.example.test/releases/tag/v9.9.9", "1.0.18") == null);
+    Check(await Newer(tag + "v2.0.0-beta", "1.0.18") == null);
+});
+AsyncTest("A downloaded version of the app is checked and what was broken off is removed", async () =>
+{
+    var home = Area(); var app = Path.Combine(home, "PCBangSetup.exe"); File.WriteAllText(app, "old");
+    byte[] fresh = File.ReadAllBytes(Environment.ProcessPath!); var info = System.Diagnostics.FileVersionInfo.GetVersionInfo(Environment.ProcessPath!); var version = new Version(info.FileMajorPart, info.FileMinorPart, info.FileBuildPart);
+    string hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(fresh));
+    using var http = new HttpClient(new FakeHttpHandler(request => new HttpResponseMessage(HttpStatusCode.OK)
+    {
+        RequestMessage = request, Content = request.RequestUri!.Host == "api.github.com"
+        ? new StringContent($"{{\"assets\":[{{\"name\":\"PCBangSetup.exe\",\"browser_download_url\":\"https://github.com/JaeHeonLEE-0829/PC_Bang_Auto_Setting_APP/releases/download/v9/PCBangSetup.exe\",\"digest\":\"sha256:{hash}\"}}]}}") : new ByteArrayContent(fresh)
+    }));
+    var folder = Path.Combine(home, "PCBangSetup.update"); var update = new AppUpdate(Path.Combine(home, "PCBangSetup (1).exe"), new Version(0, 1, 0), new OfficialDownloads(http));
+    Check(await update.DownloadAsync(version, _ => { }, CancellationToken.None) == Path.Combine(folder, "PCBangSetup (1).exe"));
+    update = new AppUpdate(app, new Version(0, 1, 0), new OfficialDownloads(http));
+    var file = await update.DownloadAsync(version, _ => { }, CancellationToken.None);
+    Check(file == Path.Combine(folder, "PCBangSetup.exe") && File.ReadAllBytes(file).SequenceEqual(fresh) && File.ReadAllText(app) == "old");
+    bool refused = false; try { await update.DownloadAsync(new Version(9, 9, 9), _ => { }, CancellationToken.None); } catch (SetupException) { refused = true; }
+    Check(refused && !Directory.Exists(folder)); hash = new string('0', 64); refused = false;
+    try { await update.DownloadAsync(version, _ => { }, CancellationToken.None); } catch (SetupException) { refused = true; }
+    Check(refused && !Directory.Exists(folder) && File.ReadAllText(app) == "old");
+});
+Test("The new exe takes the old one's place, and leaves it where that is not possible", () =>
+{
+    var home = Area(); var app = Path.Combine(home, "PCBangSetup.exe"); var folder = Path.Combine(home, "PCBangSetup.update"); var fresh = Path.Combine(folder, "PCBangSetup.exe");
+    Directory.CreateDirectory(folder); File.WriteAllText(app, "old"); File.WriteAllText(fresh, "new"); var opened = new List<string>();
+    Check(AppUpdate.TakePlace(fresh, app, int.MaxValue, (target, argument) => opened.Add(target + argument)) && File.ReadAllText(app) == "new" && opened.SequenceEqual([app + AppUpdate.UpdatedArgument]));
+    AppUpdate.RemoveRest(app); Check(!Directory.Exists(folder)); opened.Clear();
+    Directory.CreateDirectory(folder); File.WriteAllText(fresh, "newer");
+    using (new FileStream(app, FileMode.Open, FileAccess.Read, FileShare.Read))
+        Check(!AppUpdate.TakePlace(fresh, app, int.MaxValue, (target, argument) => opened.Add(target + argument), TimeSpan.FromMilliseconds(300)));
+    Check(File.ReadAllText(app) == "new" && opened.SequenceEqual([app + AppUpdate.FailedArgument]) && !File.Exists(app + ".part"));
+    // The new exe runs meanwhile, so its own file stays where it is.
+    opened.Clear();
+    using (new FileStream(fresh, FileMode.Open, FileAccess.Read, FileShare.Read))
+        Check(AppUpdate.TakePlace(fresh, app, int.MaxValue, (target, argument) => opened.Add(argument)) && File.ReadAllText(app) == "newer" && opened.SequenceEqual([AppUpdate.UpdatedArgument]));
+    AppUpdate.RemoveRest(app); Check(Directory.GetFileSystemEntries(home).Length == 1);
+});
+Test("Only taskbar menus of this session's programs are removed", () =>
+{
+    var recent = Area(); var lists = Directory.CreateDirectory(Path.Combine(recent, "CustomDestinations")).FullName; var since = DateTime.UtcNow.AddMinutes(-1); const string session = @"C:\Users\사용자\AppData\Local\PCBangSetup\Sessions\0123";
+    string Menu(string name, string text, bool odd = false, bool old = false)
+    {
+        var file = Path.Combine(lists, name + ".customDestinations-ms"); byte[] body = [.. (odd ? new byte[] { 1 } : []), .. Encoding.Unicode.GetBytes("..." + text + "...")];
+        File.WriteAllBytes(file, body); if (old) File.SetCreationTimeUtc(file, DateTime.UtcNow.AddDays(-1)); return file;
+    }
+    var mine = Menu("a", session.ToUpperInvariant() + @"\Brave\brave.exe"); var shifted = Menu("b", session + @"\Profile https://example.com/", odd: true);
+    var other = Menu("c", @"C:\Program Files\Other\other.exe"); var earlier = Menu("d", session, old: true); var empty = Path.Combine(lists, "e.customDestinations-ms"); File.WriteAllBytes(empty, []);
+    ProgramTraces.ForgetTaskbarMenus(recent, [session], since);
+    Check(!File.Exists(mine) && !File.Exists(shifted) && File.Exists(other) && File.Exists(earlier) && File.Exists(empty));
+    var local = Area(); var icons = Directory.CreateDirectory(Path.Combine(local, "Packages", "Microsoft.Windows.Search_x", "LocalState", "AppIconCache", "100")).FullName;
+    File.WriteAllText(Path.Combine(icons, "local_cloudvault"), ""); File.WriteAllText(Path.Combine(icons, "other"), ""); ProgramTraces.ForgetSearchIcon(local, "local_cloudvault");
+    Check(Directory.GetFiles(icons).Select(Path.GetFileName).SequenceEqual(["other"])); ProgramTraces.ForgetSearchIcon(Area(), "local_cloudvault");
+});
+Test("AnyDesk's rest is removed only where it was not there before, and recordings stay", () =>
+{
+    var videos = Area(); var temp = Area(); string key = @"Software\PCBangSetupTests-" + Guid.NewGuid().ToString("N"); var traces = new AnyDeskTraces(videos, temp, key);
+    void Create() { Directory.CreateDirectory(Path.Combine(videos, "AnyDesk", "screen recordings")); File.WriteAllText(Path.Combine(temp, "gcapi.dll"), ""); Microsoft.Win32.Registry.CurrentUser.CreateSubKey(key).Dispose(); }
+    try
+    {
+        var added = traces.Absent(); Check(added.Count == 3); Create(); Check(traces.Absent().Count == 0);
+        traces.Remove([]); Check(traces.Absent().Count == 0); traces.Remove(added); Check(traces.Absent().Count == 3 && Directory.Exists(videos));
+        Create(); File.WriteAllText(Path.Combine(videos, "AnyDesk", "screen recordings", "mine.anydesk"), ""); traces.Remove(added); Check(File.Exists(Path.Combine(videos, "AnyDesk", "screen recordings", "mine.anydesk")));
+    }
+    finally { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(key, false); }
+});
+Test("The icon on the desktop opens the dedicated browser and never replaces a file", () =>
+{
+    var desktop = Area(); var path = DesktopShortcut.Create(desktop, Path.Combine(Environment.SystemDirectory, "cmd.exe"), BrowserAutomation.Arguments(@"C:\Users\홍 길동\Profile"));
+    Check(path == Path.Combine(desktop, DesktopShortcut.Name) && Encoding.Unicode.GetString(File.ReadAllBytes(path)) is var even && Encoding.Unicode.GetString(File.ReadAllBytes(path), 1, (int)new FileInfo(path).Length - 1) is var odd
+        && (even + odd).Contains("\"--user-data-dir=C:\\Users\\홍 길동\\Profile\" --no-first-run"));
+    Check(DesktopShortcut.Create(desktop, "x", []) == null);
 });
 Test("AnyDesk existing configuration is restored byte for byte", () =>
 {

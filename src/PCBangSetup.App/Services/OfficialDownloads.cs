@@ -18,35 +18,24 @@ public sealed class OfficialDownloads
         return client;
     }
 
-    public async Task<string> BraveAsync(string folder, Action<string> progress, CancellationToken token)
+    /// <summary>Brave as the ZIP Brave publishes beside its installer: it runs from any folder and registers nothing with Windows.</summary>
+    public Task<string> BraveAsync(string folder, Action<string> progress, CancellationToken token) =>
+        GitHubAssetAsync("brave/brave-browser", @"^brave-v\d+\.\d+\.\d+-win32-x64\.zip$", "Brave", folder, progress, token);
+
+    private const string AppRepository = "JaeHeonLEE-0829/PC_Bang_Auto_Setting_APP";
+
+    /// <summary>The version of this app's latest release, read from where GitHub sends "latest" to: that costs none of the 60 questions an hour a whole PC room shares.</summary>
+    public async Task<Version?> LatestAppVersionAsync(CancellationToken token)
     {
-        progress("공식 Brave 배포 정보를 확인하고 있습니다.");
-        using var response = await http.GetAsync("https://api.github.com/repos/brave/brave-browser/releases/latest", token);
+        using var request = new HttpRequestMessage(HttpMethod.Head, $"https://github.com/{AppRepository}/releases/latest");
+        using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
         response.EnsureSuccessStatusCode();
-        using var json = JsonDocument.Parse(await response.Content.ReadAsStreamAsync(token));
-        var assets = json.RootElement.GetProperty("assets").EnumerateArray().ToArray();
-        const string name = "BraveBrowserStandaloneSilentSetup.exe";
-        string Asset(string assetName)
-        {
-            var item = assets.FirstOrDefault(x => x.GetProperty("name").GetString() == assetName);
-            if (item.ValueKind == JsonValueKind.Undefined) throw new SetupException("공식 Brave 설치 파일을 찾지 못했습니다.");
-            var url = item.GetProperty("browser_download_url").GetString()!;
-            if (!url.StartsWith("https://github.com/brave/brave-browser/releases/download/", StringComparison.Ordinal)) throw new SetupException("공식 배포 주소를 확인할 수 없습니다.");
-            return url;
-        }
-        var expectedText = await http.GetStringAsync(Asset(name + ".sha256"), token);
-        var expected = Regex.Match(expectedText, "(?i)\\b[0-9a-f]{64}\\b").Value;
-        if (expected.Length != 64) throw new SetupException("Brave 배포 파일의 검증값이 올바르지 않습니다.");
-        var path = PathSafety.Child(folder, name);
-        await DownloadAsync(Asset(name), path, progress, token);
-        await using (var input = File.OpenRead(path))
-        {
-            var hash = Convert.ToHexString(await SHA256.HashDataAsync(input, token));
-            if (!hash.Equals(expected, StringComparison.OrdinalIgnoreCase)) { File.Delete(path); throw new SetupException("다운로드 검증에 실패했습니다. 다시 시도해 주세요."); }
-        }
-        WindowsSecurity.VerifyPublisher(path, true);
-        return path;
+        var match = Regex.Match(response.RequestMessage!.RequestUri!.AbsoluteUri, "^https://github\\.com/" + Regex.Escape(AppRepository) + "/releases/tag/v(\\d+\\.\\d+\\.\\d+)$", RegexOptions.IgnoreCase);
+        return match.Success ? Version.Parse(match.Groups[1].Value) : null;
     }
+
+    public Task<string> AppAsync(string folder, Action<string> progress, CancellationToken token) =>
+        GitHubAssetAsync(AppRepository, @"^PCBangSetup\.exe$", "피시방 세팅", folder, progress, token);
 
     public Task<string> CloudVaultAsync(string folder, Action<string> progress, CancellationToken token) =>
         GitHubAssetAsync("JaeHeonLEE-0829/CloudVault", @"^CloudVault\.Setup\.\d+\.\d+\.\d+\.exe$", "CloudVault", folder, progress, token);

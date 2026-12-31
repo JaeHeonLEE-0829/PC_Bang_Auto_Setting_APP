@@ -14,6 +14,8 @@ public sealed record CloudVaultPaths(string Local, string Roaming)
     public string Uninstaller => Path.Combine(InstallFolder, "Uninstall CloudVault.exe");
     public string Profile => Path.Combine(Roaming, "cloudvault");
     public string Settings => Path.Combine(Profile, "settings.json");
+    /// <summary>CloudVault's note of its shared hidden list: "synced" once it was taken over on this PC.</summary>
+    public string HiddenSync => Path.Combine(Profile, "hidden-sync.json");
     public string RcloneConfig => Path.Combine(Roaming, "rclone", "rclone.conf");
     /// <summary>The first place CloudVault looks for rclone in, so that it also finds it when started from the Start menu.</summary>
     public string Rclone => Path.Combine(Local, "Microsoft", "WinGet", "Links", "rclone.exe");

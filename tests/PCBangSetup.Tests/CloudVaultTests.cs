@@ -28,7 +28,7 @@ static class CloudVaultTests
 
     private sealed class FakeSystem(CloudVaultPaths paths) : CloudVaultSystem(paths)
     {
-        public Version? Version; public bool Running, RclonePresent, IgnoresSwitch, FailsUninstall;
+        public Version? Version; public bool Running, RclonePresent, IgnoresSwitch, FailsUninstall, NoHiddenList;
         public List<string> Calls { get; } = [];
         public string? SettingsAtStart, ConfigAtStart;
         public override Version? InstalledVersion() => Version;
@@ -36,7 +36,7 @@ static class CloudVaultTests
         private CloudVaultPaths Paths { get; } = paths;
         public override Task InstallAsync(string installer)
         {
-            Calls.Add("install"); Check(File.Exists(installer)); Version = new(13, 32, 0);
+            Calls.Add("install"); Check(File.Exists(installer)); Version = new(13, 33, 0);
             Directory.CreateDirectory(Paths.InstallFolder); File.WriteAllText(Paths.Executable, "app"); File.WriteAllText(Paths.Uninstaller, "uninstaller");
             return Task.CompletedTask;
         }
@@ -57,6 +57,7 @@ static class CloudVaultTests
             var ui = settings["ui"] as JsonObject ?? new JsonObject(); ui["thumbnails"] = false; ui["folderPreviews"] = false; ui["preview"] = "off";
             if (settings["ui"] == null) settings["ui"] = ui;
             File.WriteAllText(Paths.Settings, settings.ToJsonString());
+            if (!NoHiddenList) File.WriteAllText(Paths.HiddenSync, "{\"version\":1,\"synced\":true,\"shown\":[]}");
         }
         public override bool IsRunning() => Running;
         public override Task StopAsync() { Calls.Add("stop"); Running = false; return Task.CompletedTask; }
@@ -89,7 +90,7 @@ static class CloudVaultTests
             else if (url.StartsWith("https://api.github.com/"))
             {
                 bool rclone = url.Contains("rclone/rclone"); byte[] bytes = rclone ? Archive : Installer;
-                string name = rclone ? "rclone-v1.0.0-windows-amd64.zip" : "CloudVault.Setup.13.32.0.exe", repository = rclone ? "rclone/rclone" : "JaeHeonLEE-0829/CloudVault";
+                string name = rclone ? "rclone-v1.0.0-windows-amd64.zip" : "CloudVault.Setup.13.33.0.exe", repository = rclone ? "rclone/rclone" : "JaeHeonLEE-0829/CloudVault";
                 string hash = WrongDigest ? new string('0', 64) : Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
                 var asset = new JsonObject { ["name"] = name, ["browser_download_url"] = (ForeignUrl ? "https://attacker.example.test/" : $"https://github.com/{repository}/releases/download/v1/") + name };
                 if (!NoDigest) asset["digest"] = "sha256:" + hash;
@@ -108,7 +109,7 @@ static class CloudVaultTests
         {
             Area = area; Paths = new(Path.Combine(area, "Local"), Path.Combine(area, "Roaming")); Directory.CreateDirectory(Paths.Local); Directory.CreateDirectory(Paths.Roaming);
             System = new(Paths); var http = Net.Client();
-            Setup = new(Paths, System, new OfficialDownloads(http), new GoogleDriveSignIn(http, port)) { StartLimit = TimeSpan.FromMilliseconds(600), SignInLimit = TimeSpan.FromSeconds(5) };
+            Setup = new(Paths, System, new OfficialDownloads(http), new GoogleDriveSignIn(http, port)) { StartLimit = TimeSpan.FromMilliseconds(600), HiddenListLimit = TimeSpan.FromMilliseconds(400), SignInLimit = TimeSpan.FromSeconds(5) };
         }
         public Task Prepare(CloudVaultConnection? connection = null) => Setup.PrepareAsync(Journal, connection ?? Connection(), Path.Combine(Area, "Downloads"), Open, Log.Add, Log.Add, () => Checkpoints++, CancellationToken.None);
         public Task<List<string>> Clean() => Setup.CleanupAsync(Journal, Log.Add, () => Checkpoints++);
@@ -122,6 +123,15 @@ static class CloudVaultTests
 
     public static void Register(Action<string, Action> test, Action<string, Func<Task>> asyncTest, Func<string> area, Func<string, JournalStore> store)
     {
+        asyncTest("The hidden list is waited for, and a missing one is said instead of failing the setup", async () =>
+        {
+            var b = new Bench(area()); await b.Prepare();
+            Check(b.Setup.HiddenListTaken() && b.Log.Any(l => l.StartsWith("숨긴 목록을 받았습니다")));
+            var late = new Bench(area()); late.System.NoHiddenList = true; await late.Prepare();
+            Check(!late.Setup.HiddenListTaken() && late.Setup.PreviewsOff() && late.Log.Any(l => l.StartsWith("숨긴 목록을 아직 받지 못했습니다")));
+            foreach (var text in new[] { "", "{", "[]", "{\"synced\":false}", "{\"synced\":\"true\"}" })
+            { File.WriteAllText(late.Paths.HiddenSync, text); Check(!late.Setup.HiddenListTaken()); }
+        });
         test("CloudVault connection is imported with its own remote names and written back unchanged", () =>
         {
             var folder = area(); string settings = Path.Combine(folder, "settings.json"), config = Path.Combine(folder, "rclone.conf");
@@ -208,7 +218,7 @@ static class CloudVaultTests
         });
         asyncTest("A CloudVault that was there has its previews switched off while it runs and gets them back", async () =>
         {
-            var b = new Bench(area()); b.System.Version = new(13, 32, 0); b.System.Running = true; b.System.RclonePresent = true;
+            var b = new Bench(area()); b.System.Version = new(13, 33, 0); b.System.Running = true; b.System.RclonePresent = true;
             b.ForeignConfig(Connection().ToConfig()); b.ForeignProfile("{\"driveRemote\":\"gdrive\",\"mine\":7,\"ui\":{\"preview\":\"normal\",\"previewPx\":512,\"folderPreviews\":true}}");
             await b.Prepare();
             Check(b.System.Calls.SequenceEqual(["start"]) && AllOff(File.ReadAllText(b.Paths.Settings)) && File.ReadAllText(b.Paths.RcloneConfig) == Connection().ToConfig());
@@ -227,7 +237,7 @@ static class CloudVaultTests
         });
         asyncTest("Previews that stay on are reported and not taken for done", async () =>
         {
-            var b = new Bench(area()); b.System.Version = new(13, 32, 0); b.System.RclonePresent = true; b.System.IgnoresSwitch = true;
+            var b = new Bench(area()); b.System.Version = new(13, 33, 0); b.System.RclonePresent = true; b.System.IgnoresSwitch = true;
             b.ForeignConfig(Connection().ToConfig()); b.ForeignProfile("{\"ui\":{\"preview\":\"large\"}}");
             Check((await ThrowsAsync<SetupException>(() => b.Prepare())).Message.Contains("미리보기"));
         });

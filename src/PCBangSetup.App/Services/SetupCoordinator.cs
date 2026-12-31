@@ -1,5 +1,4 @@
-using System.Diagnostics;
-using System.Security.Cryptography;
+using System.IO.Compression;
 using PCBangSetup.Core;
 
 namespace PCBangSetup.App.Services;
@@ -9,6 +8,7 @@ public sealed class SetupCoordinator
     private readonly JournalStore store;
     private readonly OfficialDownloads downloads = new();
     private readonly AnyDeskState anyDesk;
+    private readonly AnyDeskTraces anyDeskTraces = AnyDeskTraces.Current;
     private readonly CloudVaultSetup cloudVault;
     private BrowserAutomation? browser;
     private enum Continuation { Retry, Skip, ConfirmLogin, LoginDetected }
@@ -266,36 +266,27 @@ public sealed class SetupCoordinator
         var j = Journal!;
         var workFolder = store.SessionPath(j);
         var disk = new DriveInfo(Path.GetPathRoot(workFolder)!);
-        if (disk.AvailableFreeSpace < 1536L * 1024 * 1024)
-            throw new SetupException("작업 드라이브에 1.5 GB 이상의 여유 공간이 필요합니다.");
+        if (disk.AvailableFreeSpace < 2048L * 1024 * 1024)
+            throw new SetupException("작업 드라이브에 2 GB 이상의 여유 공간이 필요합니다.");
         var writeTest = PathSafety.Child(workFolder, "write-check.tmp");
         await File.WriteAllTextAsync(writeTest, "", token); File.Delete(writeTest);
         string? existing = ProcessTools.FindBrave();
         if (existing == null)
         {
-            // A previous uninstall can leave User Data/Installer folders. Repair the official binary
-            // without claiming ownership of pre-existing data or deleting it on cleanup.
-            bool existingData = Directory.Exists(ProcessTools.BraveUserRoot);
-            string installer = await downloads.BraveAsync(Path.Combine(store.SessionPath(j), "Downloads"),
-                m => Updated?.Invoke(new StepUpdate("brave", StepState.Running, m)), token);
-            j.OwnsBraveInstallation = j.OwnsBraveInstallation || !existingData; store.Save(j);
-            Logged?.Invoke(existingData
-                ? "기존 Brave 데이터를 보존하며 실행 파일을 복구합니다. 기존 데이터가 있던 설치는 정리 시 제거하지 않습니다."
-                : "Brave를 현재 Windows 사용자 범위에 설치합니다. 설치가 끝날 때까지 잠시 기다려 주세요.");
-            using var process = ProcessTools.Start(installer);
-            j.Processes.Add(ProcessTools.Track(process)); store.Save(j);
-            // Do not interrupt a live installer mid-write. Cancellation is applied after it exits.
-            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
-            await process.WaitForExitAsync(timeout.Token);
-            existing = ProcessTools.FindBrave();
-            if (existing == null) throw new SetupException("Brave 설치를 확인하지 못했습니다. 매장 설치 권한 또는 보안 정책을 확인해 주세요.");
-            var expected = Path.Combine(ProcessTools.BraveUserRoot, "Application", "brave.exe");
-            if (!existing.Equals(expected, StringComparison.OrdinalIgnoreCase))
-            { j.OwnsBraveInstallation = false; store.Save(j); }
-            else
+            // Not installed: an installation brings an updater, scheduled tasks and a question about the taskbar, and leaves
+            // folders behind that make the next session take Brave for the PC's own.
+            j.OwnsBraveRegistry = true; store.Save(j);
+            existing = PathSafety.Child(workFolder, "Brave\\brave.exe");
+            if (!File.Exists(existing))
             {
-                using var stream = File.OpenRead(existing);
-                j.BraveInstalledHash = Convert.ToHexString(await SHA256.HashDataAsync(stream));
+                var archive = await downloads.BraveAsync(Path.Combine(workFolder, "Downloads"), m => Updated?.Invoke(new StepUpdate("brave", StepState.Running, m)), token);
+                Updated?.Invoke(new StepUpdate("brave", StepState.Running, "Brave를 이번 세션 폴더에 풀고 있습니다."));
+                await PathSafety.DeleteTreeAsync(workFolder, "Brave.part");
+                await Task.Run(() => ZipFile.ExtractToDirectory(archive, PathSafety.Child(workFolder, "Brave.part")), token);
+                Directory.Move(PathSafety.Child(workFolder, "Brave.part"), PathSafety.Child(workFolder, "Brave"));
+                File.Delete(archive);
+                if (!File.Exists(existing)) throw new SetupException("Brave 실행 파일을 찾지 못했습니다. 다시 시도해 주세요.");
+                Logged?.Invoke("Brave를 설치하지 않고 이번 세션 폴더에서 실행합니다. 정리할 때 폴더째 지웁니다.");
             }
         }
         WindowsSecurity.VerifyPublisher(existing, true);
@@ -303,6 +294,14 @@ public sealed class SetupCoordinator
         token.ThrowIfCancellationRequested();
         browser ??= new BrowserAutomation(j, store, message => Logged?.Invoke(message));
         await browser.StartAsync(token);
+        if (j.BrowserShortcut == null)
+            try
+            {
+                j.BrowserShortcut = DesktopShortcut.Create(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), existing, BrowserAutomation.Arguments(Path.Combine(workFolder, "Profile")));
+                store.Save(j);
+                if (j.BrowserShortcut != null) Logged?.Invoke("브라우저 창을 닫았다면 바탕 화면의 ‘내 Brave’로 다시 여세요. 정리할 때 함께 지웁니다.");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException) { /* The browser itself is open. */ }
     }
 
     private async Task PrepareCloudVaultAsync(CloudVaultConnection connection, CancellationToken token)
@@ -337,6 +336,7 @@ public sealed class SetupCoordinator
         var executable = ProcessTools.FindAnyDesk() ?? await downloads.AnyDeskAsync(Path.Combine(store.SessionPath(j), "Downloads"),
             m => Updated?.Invoke(new StepUpdate("anydesk", StepState.Running, m)), token);
         WindowsSecurity.VerifyPublisher(executable, false);
+        if (!j.AnyDeskSnapshotTaken) j.AnyDeskAdded = anyDeskTraces.Absent();
         anyDesk.Capture(j);
         using var process = ProcessTools.Start(executable);
         j.Processes.Add(ProcessTools.Track(process)); store.Save(j);
@@ -409,19 +409,30 @@ public sealed class SetupCoordinator
                 localErrors.Add("이번 세션의 AnyDesk가 아직 실행 중입니다. AnyDesk 프로그램을 종료한 뒤 ‘해제 및 정리’를 다시 눌러 주세요. 설정 백업과 실행 파일은 보존했습니다.");
             else
             {
-                try { anyDesk.Restore(session); }
+                try { anyDesk.Restore(session); anyDeskTraces.Remove(session.AnyDeskAdded); session.AnyDeskAdded = []; }
                 catch (Exception ex) { localErrors.Add("AnyDesk 설정 복구: " + SafeMessage(ex)); }
             }
+            var folders = new List<string> { root };
+            if (session.CloudVault is { OwnsInstallation: true }) folders.Add(cloudVault.InstallFolder);
             try { localErrors.AddRange(await cloudVault.CleanupAsync(session, m => Logged?.Invoke(m), () => store.Save(session))); }
             catch (Exception ex) { localErrors.Add("CloudVault 정리: " + SafeMessage(ex)); }
             try { await RemoveOwnedBraveAsync(session); }
             catch (Exception ex) { localErrors.Add("Brave 제거: " + SafeMessage(ex)); }
-            foreach (var relative in new[] { "Profile", "Downloads" })
+            foreach (var relative in new[] { "Profile", "Downloads", "Brave", "Brave.part" })
             {
                 if (relative == "Downloads" && anyDeskStillRunning) continue;
-                try { PathSafety.DeleteTree(root, relative); }
+                try { await PathSafety.DeleteTreeAsync(root, relative); }
                 catch (Exception ex) { localErrors.Add(relative + " 정리: " + SafeMessage(ex)); }
             }
+            try
+            {
+                if (session.BrowserShortcut is { } icon && File.Exists(icon)) File.Delete(icon);
+                session.BrowserShortcut = null;
+                if (session.OwnsBraveRegistry && ProcessTools.FindBrave() == null) ProgramTraces.ForgetBraveRegistry();
+                session.OwnsBraveRegistry = false;
+                ProgramTraces.ForgetTaskbarMenus(Environment.GetFolderPath(Environment.SpecialFolder.Recent), folders, session.CreatedUtc);
+            }
+            catch (Exception ex) { localErrors.Add("Windows에 남은 실행 기록 정리: " + SafeMessage(ex)); }
             if (localErrors.Count == 0)
             {
                 var unusedSnapshot = PathSafety.Child(root, "anydesk.snapshot");

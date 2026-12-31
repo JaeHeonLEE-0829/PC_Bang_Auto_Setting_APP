@@ -15,14 +15,42 @@ using PCBangSetup.Core;
 /// </summary>
 static class CloudVaultProbe
 {
-    private sealed class GoogleStub : DelegatingHandler
+    /// <summary>Google's yes, and optionally a CloudVault that is not released yet (PCBANG_PROBE_INSTALLER): everything else is the real network.</summary>
+    internal sealed class ProbeNetwork : DelegatingHandler
     {
-        public GoogleStub() : base(new HttpClientHandler()) { }
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) =>
-            request.RequestUri!.Host == "oauth2.googleapis.com"
-                ? Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = request, Content = new StringContent("{\"access_token\":\"synthetic\",\"expires_in\":3599}") })
-                : base.SendAsync(request, token);
+        private readonly string? installer = Environment.GetEnvironmentVariable("PCBANG_PROBE_INSTALLER");
+        public ProbeNetwork() : base(new HttpClientHandler()) { }
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            HttpResponseMessage Answer(HttpContent content) => new(HttpStatusCode.OK) { RequestMessage = request, Content = content };
+            var url = request.RequestUri!;
+            if (url.Host == "oauth2.googleapis.com") return Task.FromResult(Answer(new StringContent("{\"access_token\":\"synthetic\",\"expires_in\":3599}")));
+            const string repository = "JaeHeonLEE-0829/CloudVault";
+            if (installer != null && url.AbsoluteUri == $"https://api.github.com/repos/{repository}/releases/latest")
+            {
+                using var file = File.OpenRead(installer); string name = Path.GetFileName(installer).Replace(' ', '.');
+                var asset = new JsonObject { ["name"] = name, ["browser_download_url"] = $"https://github.com/{repository}/releases/download/probe/{name}", ["digest"] = "sha256:" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(file)).ToLowerInvariant() };
+                return Task.FromResult(Answer(new StringContent(new JsonObject { ["assets"] = new JsonArray(asset) }.ToJsonString())));
+            }
+            if (installer != null && url.AbsoluteUri.StartsWith($"https://github.com/{repository}/releases/download/probe/")) return Task.FromResult(Answer(new StreamContent(File.OpenRead(installer))));
+            return base.SendAsync(request, token);
+        }
     }
+
+    internal static HttpClient Http()
+    {
+        var http = new HttpClient(new ProbeNetwork()) { Timeout = TimeSpan.FromMinutes(10) }; http.DefaultRequestHeaders.UserAgent.ParseAdd("PCBangSetup/1.0");
+        return http;
+    }
+
+    internal static CloudVaultConnection MadeUpConnection() => new()
+    {
+        RecoveryKitSaved = true,
+        Drive = new() { ["type"] = "drive", ["client_id"] = "123456789012-abcdefghijklmnopqrstuvwxyz012345.apps.googleusercontent.com", ["client_secret"] = "synthetic-client-secret-000", ["scope"] = "drive",
+            ["token"] = "{\"access_token\":\"synthetic\",\"token_type\":\"Bearer\",\"refresh_token\":\"synthetic\",\"expiry\":\"2099-01-01T00:00:00Z\"}" },
+        // rclone's obscured form of a made-up word; no vault has it.
+        Vault = new() { ["type"] = "crypt", ["remote"] = "gdrive:vault", ["password"] = "AAAAAAAAAAAAAAAAAAAAABjj2_9sxJ0uXG8" }
+    };
 
     public static async Task<int> RunAsync(string report)
     {
@@ -34,16 +62,9 @@ static class CloudVaultProbe
         void Expect(string name, bool value) { result[name] = value; if (!value) failures++; }
         var root = Path.Combine(paths.Local, "PCBangSetup"); var store = new JournalStore(Path.Combine(root, "Sessions"), WindowsSecurity.JournalKey(root));
         var journal = new SessionJournal(); store.Save(journal);
-        var http = new HttpClient(new GoogleStub()) { Timeout = TimeSpan.FromMinutes(10) }; http.DefaultRequestHeaders.UserAgent.ParseAdd("PCBangSetup/1.0");
+        var http = Http();
         var system = new CloudVaultSystem(paths); var setup = new CloudVaultSetup(paths, system, new OfficialDownloads(http), new GoogleDriveSignIn(http));
-        var connection = new CloudVaultConnection
-        {
-            RecoveryKitSaved = true,
-            Drive = new() { ["type"] = "drive", ["client_id"] = "123456789012-abcdefghijklmnopqrstuvwxyz012345.apps.googleusercontent.com", ["client_secret"] = "synthetic-client-secret-000", ["scope"] = "drive",
-                ["token"] = "{\"access_token\":\"synthetic\",\"token_type\":\"Bearer\",\"refresh_token\":\"synthetic\",\"expiry\":\"2099-01-01T00:00:00Z\"}" },
-            // rclone's obscured form of a made-up word; no vault has it.
-            Vault = new() { ["type"] = "crypt", ["remote"] = "gdrive:vault", ["password"] = "AAAAAAAAAAAAAAAAAAAAABjj2_9sxJ0uXG8" }
-        };
+        var connection = MadeUpConnection();
         // The command lines of the main processes: Electron's own children have --type.
         static string[] MainInstances()
         {

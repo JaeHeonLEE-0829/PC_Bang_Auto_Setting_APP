@@ -23,6 +23,15 @@ public static class BrowserDetection
         return title && save && cancel;
     }
 
+    /// <summary>
+    /// The notice "… added to Brave" after an extension was installed. It is a window of its own that takes the keyboard from
+    /// the page and stays when the page changes.
+    /// </summary>
+    public static bool IsExtensionAddedNotice(string title) => Regex.IsMatch(BrowserSemanticRules.Normalize(title),
+        @"^.+(이\(가\)|이|가) (Brave|Chrome)에 추가됨$|^.+ (has been )?added to (Brave|Chrome)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    public static bool IsCloseButton(string name) => Regex.IsMatch(BrowserSemanticRules.Normalize(name), "^(닫기|Close)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
     public static ExtensionInstallationState ReadExtension(string profile, string id)
     {
         if (!Regex.IsMatch(id, "^[a-p]{32}$")) throw new ArgumentException("Invalid extension ID.", nameof(id));
@@ -147,6 +156,14 @@ public static class BrowserDetection
         new[] { control.Name, control.Label, control.Help }.Any(text => Regex.IsMatch(BrowserSemanticRules.Normalize(text),
             "^(로그인|로그인하기|로그인 하기|로그인하세요|Log in|Sign in)$", RegexOptions.IgnoreCase)));
 
+    /// <summary>
+    /// The service's own page with its controls and without a sign-in action. It proves nothing by itself: only after this
+    /// session's own submission, and seen several times in a row, it means the login went through. That holds when the service
+    /// renames its account button, as CHZZK did in December 2026.
+    /// </summary>
+    public static bool ShowsNoSignIn(bool google, string address, IReadOnlyCollection<BrowserControl> controls) =>
+        IsServiceAddress(google, address) && controls.Count >= 10 && !HasSignInAction(controls);
+
     public static bool HasLoginEvidence(bool google, string address, IEnumerable<BrowserControl> controls)
     {
         if (!IsServiceAddress(google, address)) return false;
@@ -159,6 +176,7 @@ public static class BrowserDetection
         if (google)
             return Match("^(Google 계정:|Google Account:)") ||
                    Match("^(계정|계정 메뉴|계정 메뉴 열기|Account|Account menu|Open account menu|내 계정|My account)$");
-        return Match("^(내 프로필|내 정보|내 메뉴|마이페이지|마이 페이지|프로필 메뉴|프로필 메뉴 열기|사용자 프로필|사용자 메뉴|유저 메뉴|My profile|My page|Profile menu|Open profile menu|User menu)$");
+        // CHZZK's account button has no name until the pointer is on it. The studio link beside it is there for signed-in visitors only.
+        return Match("^(스튜디오|Studio|내 프로필|내 정보|내 메뉴|마이페이지|마이 페이지|프로필 메뉴|프로필 메뉴 열기|사용자 프로필|사용자 메뉴|유저 메뉴|My profile|My page|Profile menu|Open profile menu|User menu)$");
     }
 }

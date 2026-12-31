@@ -16,6 +16,7 @@ public partial class MainWindow : Window
     public string AppVersion => "PERSONAL EDITION  ·  v" + typeof(MainWindow).Assembly.GetName().Version?.ToString(3);
     public ObservableCollection<StepView> Steps { get; } = new(SetupCatalog.Steps.Select((s, i) => new StepView(s.Id, s.Name, s.Description, i + 1)));
     private readonly JournalStore store;
+    private readonly string dataRoot;
     private readonly SetupCoordinator coordinator;
     private List<SessionJournal> recovered = [];
     private VaultData? vault;
@@ -32,8 +33,9 @@ public partial class MainWindow : Window
     public MainWindow(string[] args)
     {
         InitializeComponent(); DataContext = this; this.args = args;
-        var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PCBangSetup");
-        store = new JournalStore(Path.Combine(root, "Sessions"), WindowsSecurity.JournalKey(root));
+        dataRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PCBangSetup");
+        var key = WindowsSecurity.JournalKey(dataRoot);
+        store = new JournalStore(Path.Combine(dataRoot, "Sessions"), key, () => WindowsSecurity.KeepJournalKey(dataRoot, key));
         coordinator = new SetupCoordinator(store);
         coordinator.Updated += update => Dispatcher.Invoke(() =>
         {
@@ -88,6 +90,46 @@ public partial class MainWindow : Window
             }
             finally { SetBusy(false); RefreshRecovery(); }
         }
+        else await UpdateAsync();
+    }
+
+    private CancellationTokenSource? updating;
+    /// <summary>The new version was started and waits for this one to end.</summary>
+    public bool HandedOver { get; private set; }
+    private void SkipUpdate(object sender, RoutedEventArgs e) => updating?.Cancel();
+
+    /// <summary>Asks for a newer version at every start and puts it in this exe's place. Without an answer the app is used as it is.</summary>
+    private async Task UpdateAsync()
+    {
+        if (AppUpdate.ForThisApp() is not { } update) return;
+        await AppUpdate.RemoveRestAsync(Environment.ProcessPath!);
+        if (args is [AppUpdate.UpdatedArgument, ..]) { AppendLog($"새 버전 {typeof(MainWindow).Assembly.GetName().Version?.ToString(3)}(으)로 바꿨습니다."); return; }
+        if (args is [AppUpdate.FailedArgument, ..]) { AppendLog("새 버전으로 바꾸지 못해 지금 버전으로 계속합니다. USB의 쓰기 금지와 남은 공간을 확인해 주세요."); return; }
+        // A session that is still open is finished with the version that began it.
+        if (RecoveryBanner.Visibility == Visibility.Visible) return;
+        updating = new CancellationTokenSource(); bool found = false;
+        SetBusy(true);
+        try
+        {
+            Version? newer;
+            using (var answer = CancellationTokenSource.CreateLinkedTokenSource(updating.Token))
+            { answer.CancelAfter(TimeSpan.FromSeconds(5)); newer = await update.NewerAsync(answer.Token); }
+            if (newer == null) return;
+            found = true; UpdateBanner.Visibility = Visibility.Visible;
+            void Tell(string message) => UpdateText.Text = $"새 버전 {newer}(으)로 바꾸고 있습니다. 끝나면 앱이 다시 열립니다.\n{message}";
+            Tell("다운로드를 준비하고 있습니다.");
+            var file = await update.DownloadAsync(newer, message => Dispatcher.BeginInvoke(() => Tell(message)), updating.Token);
+            updating.Token.ThrowIfCancellationRequested();
+            update.Hand(file);
+            HandedOver = true; closeAllowed = true; Close();
+        }
+        catch (OperationCanceledException) when (updating.IsCancellationRequested) { AppendLog("업데이트를 건너뛰었습니다. 다음에 열 때 다시 확인합니다."); }
+        catch (Exception ex)
+        {
+            AppUpdate.RemoveRest(Environment.ProcessPath!);
+            AppendLog(found ? "새 버전으로 바꾸지 못해 지금 버전으로 계속합니다. " + SetupCoordinator.SafeMessage(ex) : "새 버전이 있는지 확인하지 못했습니다. 지금 버전으로 계속합니다.");
+        }
+        finally { UpdateBanner.Visibility = Visibility.Collapsed; updating.Dispose(); updating = null; if (!HandedOver) SetBusy(false); }
     }
 
     private void RefreshRecovery()
@@ -152,7 +194,7 @@ public partial class MainWindow : Window
 
     private async void OpenVault(object sender, RoutedEventArgs e)
     {
-        var picker = new OpenFileDialog { Filter = "암호화 보관함 (*.pcvault)|*.pcvault", Title = "보관함 열기" };
+        var picker = new OpenFileDialog { AddToRecent = false, Filter = "암호화 보관함 (*.pcvault)|*.pcvault", Title = "보관함 열기" };
         if (picker.ShowDialog(this) != true) return;
         var prompt = new PasswordPrompt(this);
         if (prompt.ShowDialog() != true) { prompt.Clear(); return; }
@@ -174,7 +216,7 @@ public partial class MainWindow : Window
     {
         var editor = new VaultEditor(this);
         if (editor.ShowDialog() != true || editor.Encrypted == null || editor.Data == null) return;
-        var picker = new SaveFileDialog { Filter = "암호화 보관함 (*.pcvault)|*.pcvault", FileName = "내세팅.pcvault", Title = "암호화 보관함 저장", AddExtension = true, DefaultExt = ".pcvault" };
+        var picker = new SaveFileDialog { AddToRecent = false, Filter = "암호화 보관함 (*.pcvault)|*.pcvault", FileName = "내세팅.pcvault", Title = "암호화 보관함 저장", AddExtension = true, DefaultExt = ".pcvault" };
         if (picker.ShowDialog(this) != true) return;
         try { await VaultService.WriteAtomicAsync(picker.FileName, editor.Encrypted); SetVault(editor.Data, editor.Encrypted, picker.FileName); }
         catch { MessageBox.Show(this, "보관함을 저장하지 못했습니다. 쓰기 가능한 위치를 선택해 주세요.", "저장 실패"); }
@@ -217,7 +259,7 @@ public partial class MainWindow : Window
     private async void ExportVault(object sender, RoutedEventArgs e)
     {
         if (encryptedVault == null) return;
-        var picker = new SaveFileDialog { Filter = "암호화 보관함 (*.pcvault)|*.pcvault", FileName = "내세팅.pcvault", DefaultExt = ".pcvault", AddExtension = true };
+        var picker = new SaveFileDialog { AddToRecent = false, Filter = "암호화 보관함 (*.pcvault)|*.pcvault", FileName = "내세팅.pcvault", DefaultExt = ".pcvault", AddExtension = true };
         if (picker.ShowDialog(this) != true) return;
         try { await VaultService.WriteAtomicAsync(picker.FileName, encryptedVault); AppendLog("암호화 보관함을 내보냈습니다: " + picker.FileName); }
         catch { MessageBox.Show(this, "보관함을 내보내지 못했습니다. 저장 위치를 확인해 주세요.", "내보내기"); }
@@ -329,15 +371,24 @@ public partial class MainWindow : Window
             if (errors.Count > 0) { activity = SetupActivity.CleanupIncomplete; RefreshProgress(); foreach (var error in errors) AppendLog(error); MessageBox.Show(this, string.Join("\n", errors), "정리가 필요한 항목"); return false; }
             foreach (var row in Steps) row.Set(StepState.Pending, SetupCatalog.Steps.First(s => s.Id == row.Id).Description);
             activity = SetupActivity.Cleaned;
+            ForgetTraces();
             AppendLog("정리 완료. 원본 보관함 위치: " + (sourceVault ?? "등록되지 않음")); return true;
         }
         catch (Exception ex) { activity = SetupActivity.CleanupIncomplete; AppendLog(SetupCoordinator.SafeMessage(ex)); return false; }
         finally { SetBusy(false); RefreshRecovery(); }
     }
 
+    /// <summary>Deletes the records of finished sessions with their key. False while something is still to be cleaned up.</summary>
+    public bool ForgetTraces()
+    {
+        try { return AppTraces.ForgetRecords(dataRoot, store); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+    }
+
     private async void OnClosing(object? sender, CancelEventArgs e)
     {
         if (closeAllowed) return;
+        if (updating != null) { updating.Cancel(); ClearVault(); return; }
         if (!busy && !PendingSessions().Any()) { ClearVault(); return; }
         e.Cancel = true;
         var dialog = new ExitDialog(this);

@@ -44,6 +44,12 @@ public sealed class SessionJournal
     public string? BraveExecutable { get; set; }
     public bool OwnsBraveInstallation { get; set; }
     public string? BraveInstalledHash { get; set; }
+    /// <summary>No Brave was on this PC, so what a running Brave writes to the registry is this session's.</summary>
+    public bool OwnsBraveRegistry { get; set; }
+    /// <summary>The icon on the desktop that opens the dedicated browser again.</summary>
+    public string? BrowserShortcut { get; set; }
+    /// <summary>What AnyDesk creates outside its settings folder and was not there before (see AnyDeskTraces).</summary>
+    public List<string> AnyDeskAdded { get; set; } = [];
     public bool AnyDeskConfigWasAbsent { get; set; }
     public bool AnyDeskConfigRecorded { get; set; }
     public bool AnyDeskSnapshotTaken { get; set; }
@@ -102,7 +108,7 @@ public static class SetupCatalog
     };
     public static readonly (string Id, string Name, string Description)[] Steps =
     [
-        ("brave", "Brave 브라우저", "기존 설치 확인 · 전용 프로필 준비"),
+        ("brave", "Brave 브라우저", "설치된 Brave 확인 · 없으면 이번 세션 폴더에서 실행"),
         ("browserdefaults", "Google 기본 설정", "전용 Brave의 홈페이지 · 주소창 검색엔진 설정"),
         ("decibel", "데시벨 리미터", "브라우저 탭의 갑작스러운 큰 소리 제한"),
         ("autochzzk", "오토 치지직", "공식 Chrome 웹 스토어 확장 설치"),

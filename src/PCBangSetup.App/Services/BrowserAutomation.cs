@@ -50,12 +50,19 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
         return result.State == SelectionState.Unique ? elements[result.Index] : null;
     }
 
+    /// <summary>How the dedicated browser is opened, by this app and by the icon on the desktop.</summary>
+    public static string[] Arguments(string profile) =>
+        ["--user-data-dir=" + profile, "--no-first-run", "--no-default-browser-check", "--disable-background-mode", "--force-renderer-accessibility=complete"];
+
     public async Task StartAsync(CancellationToken token)
     {
         if (TryBindWindow()) return;
         Directory.CreateDirectory(Profile);
-        using var process = ProcessTools.Start(journal.BraveExecutable!, "--user-data-dir=" + Profile,
-            "--no-first-run", "--no-default-browser-check", "--disable-background-mode", "--force-renderer-accessibility=complete", BrowserSettingsRules.GoogleHome);
+        if (ProcessTools.FindSessionProcesses(Profile, Path.Combine(store.SessionPath(journal), "Downloads", "AnyDesk.exe")).Count == 0)
+            try { BrowserPreferences.TurnOffPasswordSaving(Profile); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+            { report?.Invoke("전용 Brave의 비밀번호 저장 안내를 미리 끄지 못했습니다. 안내가 나오면 저장하지 않고 닫습니다."); }
+        using var process = ProcessTools.Start(journal.BraveExecutable!, [.. Arguments(Profile), BrowserSettingsRules.GoogleHome]);
         journal.Processes.Add(ProcessTools.Track(process));
         store.Save(journal);
         for (int i = 0; i < 60; i++)
@@ -238,8 +245,28 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
         return $"Native tabs={tabs.Count}; selectedChzzk={BrowserDetection.IsServiceAddress(false, address)}; selectedYouTube={BrowserDetection.IsServiceAddress(true, address)}";
     }, token);
 
+    /// <summary>
+    /// Closes the notice that an extension was added. Nothing else is closed here: a permission, a passkey or a security
+    /// window is the user's to answer.
+    /// </summary>
+    private bool CloseExtensionNotice()
+    {
+        bool closed = false;
+        foreach (var popup in Native.PopupsOf(window))
+            try
+            {
+                var notice = AutomationElement.FromHandle(popup);
+                if (!BrowserDetection.IsExtensionAddedNotice(notice.Current.Name)) continue;
+                closed |= Invoke(Elements(notice, ControlType.Button).FirstOrDefault(b => !InDocument(b) && BrowserDetection.IsCloseButton(b.Current.Name)));
+            }
+            catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException or ArgumentException)
+            { /* The notice went by itself. */ }
+        return closed;
+    }
+
     private void Focus(AutomationElement element)
     {
+        if (Native.GetForegroundWindow() != window && CloseExtensionNotice()) Thread.Sleep(100);
         Native.SetForegroundWindow(window);
         if (element.Current.IsOffscreen && element.TryGetCurrentPattern(ScrollItemPattern.Pattern, out var scroll))
             ((ScrollItemPattern)scroll).ScrollIntoView();
@@ -345,6 +372,7 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
     private bool DismissPasswordSavePrompt()
     {
         if (!BrowserDetection.HasPasswordSavePrompt(NativePromptControls(Root()))) return false;
+        CloseExtensionNotice();
         Native.SetForegroundWindow(window);
         if (Native.GetForegroundWindow() != window)
             throw new UserActionRequiredException("전용 Brave의 비밀번호 저장 창을 취소한 뒤 다시 확인해 주세요.");
@@ -408,7 +436,12 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
             catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException)
             { return false; }
         }, ct), TimeSpan.FromSeconds(45), TimeSpan.FromMilliseconds(500), token);
-        if (installed) return;
+        if (installed)
+        {
+            // The notice comes a moment after the installation and would take the keyboard from the next step.
+            for (int attempt = 0; attempt < 12 && !await Task.Run(CloseExtensionNotice, token); attempt++) await Task.Delay(250, token);
+            return;
+        }
         Diagnose(AutomationStage.Extension, BrowserRule.ExtensionConfirmV1, AutomationFailure.Timeout);
         throw new UserActionRequiredException("설치 완료를 확인하지 못했습니다. 전용 Brave에서 확장 설치 또는 권한 승인을 마친 뒤 다시 확인해 주세요.");
     }
@@ -628,6 +661,8 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
     public async Task<bool> VerifyLoginAsync(bool google, CancellationToken token, bool navigateToService = false, bool allowFocus = true)
     {
         if (navigateToService && allowFocus) await EnsureServiceTabAsync(google, token);
+        bool submitted = journal.LoginPhases.GetValueOrDefault(google ? "google" : "naver") >= 2;
+        int withoutSignIn = 0;
         for (int attempt = 0; attempt < 8; attempt++)
         {
             token.ThrowIfCancellationRequested();
@@ -639,11 +674,9 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
                     if (!BrowserDetection.IsServiceAddress(google, address)) return false;
                     var root = Root();
                     var controls = LoginControls(root, google);
-                    if (BrowserDetection.HasLoginEvidence(google, address, controls))
-                    {
-                        return true;
-                    }
-                    return false;
+                    if (BrowserDetection.HasLoginEvidence(google, address, controls)) return true;
+                    withoutSignIn = submitted && BrowserDetection.ShowsNoSignIn(google, address, controls) ? withoutSignIn + 1 : 0;
+                    return withoutSignIn >= 5;
                 }, token);
                 if (detected)
                 {
@@ -707,6 +740,17 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
         internal static Input Unicode(char value, bool up) => new() { Type = 1, Data = new Union { Keyboard = new Keyboard { Scan = value, Flags = 4u | (up ? 2u : 0u) } } };
         [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] internal static extern bool SetForegroundWindow(IntPtr window);
         [DllImport("user32.dll")] internal static extern IntPtr GetForegroundWindow();
+        private delegate bool WindowVisitor(IntPtr window, IntPtr state);
+        [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool EnumWindows(WindowVisitor visitor, IntPtr state);
+        [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool IsWindowVisible(IntPtr window);
+        [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr window, uint relation);
+        /// <summary>The visible windows the browser opened for this window of its own.</summary>
+        internal static List<IntPtr> PopupsOf(IntPtr owner)
+        {
+            var found = new List<IntPtr>();
+            if (owner != IntPtr.Zero) EnumWindows((candidate, _) => { if (IsWindowVisible(candidate) && GetWindow(candidate, 4) == owner) found.Add(candidate); return true; }, IntPtr.Zero);
+            return found;
+        }
         [DllImport("user32.dll", SetLastError = true)] internal static extern uint SendInput(uint count, Input[] inputs, int size);
     }
 }

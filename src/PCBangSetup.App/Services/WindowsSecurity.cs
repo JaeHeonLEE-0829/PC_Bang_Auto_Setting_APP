@@ -14,15 +14,28 @@ public static class WindowsSecurity
     private static extern bool CryptUnprotectData(ref Blob input, IntPtr description, IntPtr entropy, IntPtr reserved, IntPtr prompt, int flags, out Blob output);
     [DllImport("kernel32.dll")] private static extern IntPtr LocalFree(IntPtr ptr);
 
+    /// <summary>The key of the records on this PC, or a new one. A new one is written by <see cref="KeepJournalKey"/> with the first record: opening the app alone leaves nothing.</summary>
     public static byte[] JournalKey(string dataRoot)
     {
-        Directory.CreateDirectory(dataRoot);
         var file = PathSafety.Child(dataRoot, "journal.key");
-        if (File.Exists(file)) return Unprotect(File.ReadAllBytes(file));
-        var key = RandomNumberGenerator.GetBytes(32);
-        var protectedKey = Transform(key, true);
-        using (var stream = new FileStream(file, FileMode.CreateNew, FileAccess.Write, FileShare.None)) stream.Write(protectedKey);
-        return key;
+        return File.Exists(file) ? Unprotect(File.ReadAllBytes(file)) : RandomNumberGenerator.GetBytes(32);
+    }
+
+    public static void KeepJournalKey(string dataRoot, byte[] key)
+    {
+        var file = PathSafety.Child(dataRoot, "journal.key");
+        if (File.Exists(file)) return;
+        Directory.CreateDirectory(dataRoot);
+        var part = file + ".tmp";
+        File.WriteAllBytes(part, Transform(key, true)); File.Move(part, file);
+    }
+
+    /// <summary>Only once no record is left.</summary>
+    public static void ForgetJournalKey(string dataRoot)
+    {
+        if (!Directory.Exists(dataRoot)) return;
+        foreach (var name in new[] { "journal.key", "journal.key.tmp" }) { var file = PathSafety.Child(dataRoot, name); if (File.Exists(file)) File.Delete(file); }
+        if (!Directory.EnumerateFileSystemEntries(dataRoot).Any()) Directory.Delete(dataRoot);
     }
 
     public static byte[] Protect(byte[] input) => Transform(input, true);

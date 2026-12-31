@@ -3,7 +3,8 @@ using System.Text.Json;
 
 namespace PCBangSetup.Core;
 
-public sealed class JournalStore(string root, byte[] authenticationKey)
+/// <param name="beforeRecord">Called before a record is written: the key that signs it has to be on this PC first.</param>
+public sealed class JournalStore(string root, byte[] authenticationKey, Action? beforeRecord = null)
 {
     private sealed record SignedJournal(string Payload, string Mac);
     public string Root { get; } = Path.GetFullPath(root);
@@ -16,6 +17,7 @@ public sealed class JournalStore(string root, byte[] authenticationKey)
     public void Save(SessionJournal journal)
     {
         var folder = SessionPath(journal);
+        beforeRecord?.Invoke();
         Directory.CreateDirectory(folder);
         byte[] payload = JsonSerializer.SerializeToUtf8Bytes(journal);
         byte[] mac = HMACSHA256.HashData(authenticationKey, payload);
@@ -41,6 +43,21 @@ public sealed class JournalStore(string root, byte[] authenticationKey)
         }
         catch (Exception ex) when (ex is JsonException or FormatException or ArgumentException or InvalidDataException or NullReferenceException)
         { throw new InvalidDataException("변경 기록을 검증할 수 없어 자동 정리를 중단했습니다."); }
+    }
+
+    /// <summary>
+    /// Deletes the records of cleaned-up sessions. False when a session is still open or a record can not be read: everything
+    /// stays then, because the key and the records are what a later cleanup needs.
+    /// </summary>
+    public bool Forget()
+    {
+        var (open, invalid) = Recover();
+        if (open.Count > 0 || invalid > 0) return false;
+        if (!Directory.Exists(Root)) return true;
+        foreach (var folder in Directory.EnumerateDirectories(Root).Select(d => Path.GetFileName(d)!).Where(name => Guid.TryParseExact(name, "N", out _)).ToArray())
+            PathSafety.DeleteTree(Root, folder);
+        if (!Directory.EnumerateFileSystemEntries(Root).Any()) Directory.Delete(Root);
+        return true;
     }
 
     public (List<SessionJournal> Sessions, int Invalid) Recover()

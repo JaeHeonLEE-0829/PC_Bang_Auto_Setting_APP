@@ -27,6 +27,14 @@ public static class PathSafety
         Directory.Delete(target, true);
     }
 
+    /// <summary>The same with patience: a process that has just ended may hold its files for a moment.</summary>
+    public static async Task DeleteTreeAsync(string root, string relative)
+    {
+        for (int attempt = 0; ; attempt++)
+            try { DeleteTree(root, relative); return; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && attempt < 8) { await Task.Delay(400); }
+    }
+
     private static void Inspect(string directory)
     {
         RejectLinks(directory);
