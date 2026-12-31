@@ -380,6 +380,7 @@ static class CloudVaultTests
             foreach (var (id, address) in new[] { ("Synthetic-id", "synthetic-id@naver.com"), ("synthetic_1@naver.com", "synthetic_1@naver.com"), ("01012345678", null), ("someone@example.test", null), ("", null) })
                 Check(PhoneNotice.Address(With(id, Connection())) == address, id);
             Check(PhoneNotice.Address(With("synthetic-id", null)) == null && PhoneNotice.Address(null) == null);
+            Check(!PhoneNotice.HasDrive(With("synthetic-id", null)) && PhoneNotice.NaverAddress(With("synthetic-id", null)) == "synthetic-id@naver.com" && PhoneNotice.Masked("synthetic-id@naver.com") == "sy****@naver.com");
 
             var asked = new List<string>(); bool refused = false;
             var client = new HttpClient(new FakeHttpHandler(request =>

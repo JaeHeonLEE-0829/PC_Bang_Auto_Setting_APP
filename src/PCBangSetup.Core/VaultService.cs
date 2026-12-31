@@ -4,6 +4,23 @@ using System.Text.Json;
 
 namespace PCBangSetup.Core;
 
+/// <summary>
+/// The key of an opened vault, so that the app can save a small change without asking for the password again. It never leaves
+/// the memory and is cleared when the vault is locked.
+/// </summary>
+public sealed class VaultKey : IDisposable
+{
+    private readonly byte[] key;
+    private bool cleared;
+    internal VaultKey(byte[] salt, int iterations, byte[] key) { Salt = salt; Iterations = iterations; this.key = key; }
+    internal byte[] Salt { get; }
+    internal int Iterations { get; }
+    // A cleared key is all zeros: nothing may be encrypted with it.
+    internal byte[] Key => cleared ? throw new ObjectDisposedException(nameof(VaultKey)) : key;
+    public void Dispose() { cleared = true; CryptographicOperations.ZeroMemory(key); }
+    public override string ToString() => "[보관함 열쇠]";
+}
+
 public sealed class VaultService
 {
     private const int Iterations = 600_000;
@@ -12,23 +29,43 @@ public sealed class VaultService
 
     public byte[] Encrypt(VaultData data, string password)
     {
+        using var key = NewKey(data, password);
+        return Encrypt(data, key);
+    }
+
+    /// <summary>A key for a new vault file, made from its password.</summary>
+    public VaultKey NewKey(VaultData data, string password)
+    {
         if (password.Length < 10 || password.Length > 1024)
             throw new ArgumentException("보관함 암호는 10~1,024자로 입력해 주세요.");
         Validate(data);
-        byte[] salt = RandomNumberGenerator.GetBytes(16), nonce = RandomNumberGenerator.GetBytes(12);
-        byte[] plain = JsonSerializer.SerializeToUtf8Bytes(data), cipher = new byte[plain.Length], tag = new byte[16];
-        byte[] key = Rfc2898DeriveBytes.Pbkdf2(password, salt, Iterations, HashAlgorithmName.SHA256, 32);
+        byte[] salt = RandomNumberGenerator.GetBytes(16);
+        return new VaultKey(salt, Iterations, Rfc2898DeriveBytes.Pbkdf2(password, salt, Iterations, HashAlgorithmName.SHA256, 32));
+    }
+
+    /// <summary>Encrypts with the key of the opened vault: the password stays the same, and every file gets its own nonce.</summary>
+    public byte[] Encrypt(VaultData data, VaultKey key)
+    {
+        Validate(data);
+        byte[] nonce = RandomNumberGenerator.GetBytes(12), plain = JsonSerializer.SerializeToUtf8Bytes(data), cipher = new byte[plain.Length], tag = new byte[16];
         try
         {
-            using var aes = new AesGcm(key, 16);
-            aes.Encrypt(nonce, plain, cipher, tag, Aad(Iterations));
-            return JsonSerializer.SerializeToUtf8Bytes(new Envelope(1, "PBKDF2-SHA256", Iterations,
-                Convert.ToBase64String(salt), Convert.ToBase64String(nonce), Convert.ToBase64String(tag), Convert.ToBase64String(cipher)));
+            using var aes = new AesGcm(key.Key, 16);
+            aes.Encrypt(nonce, plain, cipher, tag, Aad(key.Iterations));
+            return JsonSerializer.SerializeToUtf8Bytes(new Envelope(1, "PBKDF2-SHA256", key.Iterations,
+                Convert.ToBase64String(key.Salt), Convert.ToBase64String(nonce), Convert.ToBase64String(tag), Convert.ToBase64String(cipher)));
         }
-        finally { CryptographicOperations.ZeroMemory(key); CryptographicOperations.ZeroMemory(plain); }
+        finally { CryptographicOperations.ZeroMemory(plain); }
     }
 
     public VaultData Decrypt(ReadOnlySpan<byte> bytes, string password)
+    {
+        var (data, key) = Open(bytes, password);
+        key.Dispose(); return data;
+    }
+
+    /// <summary>Decrypts a vault and hands over its key as well. The caller clears it.</summary>
+    public (VaultData Data, VaultKey Key) Open(ReadOnlySpan<byte> bytes, string password)
     {
         if (bytes.Length > MaxBytes || password.Length > 1024) throw new InvalidDataException("보관함 크기가 올바르지 않습니다.");
         byte[]? key = null, plain = null;
@@ -49,7 +86,8 @@ public sealed class VaultService
             aes.Decrypt(nonce, cipher, tag, plain, Aad(envelope.Iterations));
             var data = JsonSerializer.Deserialize<VaultData>(plain) ?? throw new InvalidDataException();
             Validate(data);
-            return data;
+            var opened = new VaultKey(salt, envelope.Iterations, key); key = null;
+            return (data, opened);
         }
         catch (Exception ex) when (ex is JsonException or FormatException or CryptographicException or InvalidDataException or ArgumentException or NullReferenceException)
         { throw new InvalidDataException("암호가 다르거나 보관함이 손상되었습니다."); }

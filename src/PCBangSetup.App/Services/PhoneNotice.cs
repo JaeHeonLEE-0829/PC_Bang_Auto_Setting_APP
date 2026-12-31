@@ -18,9 +18,15 @@ public sealed class PhoneNotice(HttpClient http, GoogleDriveSignIn signIn)
     private const string Mark = "pcbangNotice";
 
     /// <summary>The user's own Naver address, or null when the vault can not reach it: no Drive connection, or a phone number as the ID.</summary>
-    public static string? Address(VaultData? vault)
+    public static string? Address(VaultData? vault) => HasDrive(vault) ? NaverAddress(vault) : null;
+    public static bool HasDrive(VaultData? vault) => vault?.CloudVault is { RefreshToken.Length: > 0 };
+
+    /// <summary>The address as other people in the room may see it.</summary>
+    public static string Masked(string address) => address[..2] + "****" + address[address.IndexOf('@')..];
+
+    public static string? NaverAddress(VaultData? vault)
     {
-        if (vault?.CloudVault is not { RefreshToken.Length: > 0 }) return null;
+        if (vault == null) return null;
         string id = vault.Naver.UserName.Trim().ToLowerInvariant();
         if (id.EndsWith("@naver.com", StringComparison.Ordinal)) id = id[..^"@naver.com".Length];
         return Regex.IsMatch(id, "^[a-z0-9][a-z0-9_-]{4,19}$") && !Regex.IsMatch(id, @"^01\d{8,9}$") ? id + "@naver.com" : null;

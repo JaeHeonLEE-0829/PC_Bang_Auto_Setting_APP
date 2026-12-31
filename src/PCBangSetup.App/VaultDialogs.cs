@@ -39,6 +39,8 @@ public sealed class VaultEditor : Window
     private CloudVaultConnection? cloudVault;
     public byte[]? Encrypted { get; private set; }
     public VaultData? Data { get; private set; }
+    /// <summary>The key of <see cref="Encrypted"/>; whoever takes the vault clears it.</summary>
+    public VaultKey? Key { get; private set; }
 
     public VaultEditor(Window owner, VaultData? existing = null)
     {
@@ -62,7 +64,9 @@ public sealed class VaultEditor : Window
             : "기존 비밀번호를 수정하고 저장할 보관함 암호를 입력하세요. 기존 보관함 암호를 다시 사용해도 됩니다. 아이디 변경은 새 보관함에서 가능합니다.",
             TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 6) });
         Add(panel, "보관함 이름", name);
-        Add(panel, "네이버 아이디", naver); Add(panel, "네이버 비밀번호", naverPassword);
+        Add(panel, "네이버 아이디", naver);
+        panel.Children.Add(new TextBlock { Text = "휴대폰 알림도 이 아이디의 네이버 메일로 갑니다. 전화번호 대신 아이디를 적어 주세요.", TextWrapping = TextWrapping.Wrap, FontSize = 11, Margin = new Thickness(0, 6, 0, 0) });
+        Add(panel, "네이버 비밀번호", naverPassword);
         Add(panel, "Google 이메일", google); Add(panel, "Google 비밀번호", googlePassword);
         Add(panel, "집 PC AnyDesk 주소 · 비워두면 자동 연결 안 함", anyDeskAddress);
         Add(panel, "집 PC AnyDesk 접속 비밀번호 · 선택", anyDeskPassword);
@@ -84,9 +88,13 @@ public sealed class VaultEditor : Window
                 bool remember = anyDeskRemember.IsChecked == true;
                 string revision = existing != null && address == AnyDeskTarget.Normalize(existing.AnyDeskAddress) && remotePassword == existing.AnyDeskPassword && remember == existing.AnyDeskRememberLogin
                     ? existing.AnyDeskSettingsRevision : Guid.NewGuid().ToString("N");
-                var data = new VaultData { Name = name.Text.Trim(), Naver = new Credentials(naver.Text.Trim(), naverPassword.Password), Google = new Credentials(google.Text.Trim(), googlePassword.Password), AnyDeskAddress = address, AnyDeskPassword = remotePassword, AnyDeskRememberLogin = remember, AnyDeskSettingsRevision = revision, CloudVault = cloudVault };
+                var data = new VaultData { Name = name.Text.Trim(), Naver = new Credentials(naver.Text.Trim(), naverPassword.Password), Google = new Credentials(google.Text.Trim(), googlePassword.Password), AnyDeskAddress = address, AnyDeskPassword = remotePassword, AnyDeskRememberLogin = remember, AnyDeskSettingsRevision = revision, CloudVault = cloudVault,
+                    // Another client can mean another Google account, and its mail is not marked as VIP yet.
+                    PhoneReady = existing?.PhoneReady == true && cloudVault?.ClientId == existing.CloudVault?.ClientId };
                 string password = master.Password;
-                Encrypted = await Task.Run(() => new VaultService().Encrypt(data, password));
+                var service = new VaultService();
+                var key = await Task.Run(() => service.NewKey(data, password));
+                Encrypted = service.Encrypt(data, key); Key = key;
                 Data = data; DialogResult = true;
             }
             catch (ArgumentException ex) { error.Text = ex.Message; }

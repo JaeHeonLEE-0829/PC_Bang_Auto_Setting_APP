@@ -20,6 +20,8 @@ public sealed record VaultData
     public string AnyDeskSettingsRevision { get; init; } = "";
     /// <summary>The CloudVault connection taken from the user's own PC; null while none was taken.</summary>
     public CloudVaultConnection? CloudVault { get; init; }
+    /// <summary>The user saw a notice of this app on the phone: the Naver app was told to announce it (see PhoneNotice).</summary>
+    public bool PhoneReady { get; init; }
     public override string ToString() => "[잠금 해제된 보관함]";
 }
 

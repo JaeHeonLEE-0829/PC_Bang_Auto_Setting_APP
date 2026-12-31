@@ -13,6 +13,7 @@ if (args.Length == 2 && args[0] == "--probe-progress-overlay") return await Prog
 if (args.Length == 2 && args[0] == "--probe-cloudvault-step") return await CloudVaultProbe.RunAsync(args[1]);
 
 if (args.Length == 2 && args[0] == "--probe-full-cycle") return await FullCycleProbe.RunAsync(args[1]);
+if (args.Length == 2 && args[0] == "--probe-phone-guide") return await PhoneGuideProbe.RunAsync(args[1]);
 if (args.Length == 2 && args[0] == "--probe-letters") return await LetterProbe.RunAsync(args[1]);
 if (args.Length == 2 && args[0] == "--probe-drive") return await FullCycleProbe.RunDriveAsync(args[1]);
 
@@ -698,6 +699,16 @@ Test("Vault output contains neither IDs nor passwords", () =>
     Check(!text.Contains(data.Google.UserName) && !text.Contains(data.Google.Password) && !text.Contains(data.Naver.Password));
 });
 Test("Vault uses a fresh salt and nonce on each export", () => Check(!encrypted.SequenceEqual(vault.Encrypt(data, password))));
+Test("An opened vault saves a small change under the same password, and never with a cleared key", () =>
+{
+    var (opened, key) = vault.Open(encrypted, password); Check(!opened.PhoneReady && opened == data);
+    var again = vault.Encrypt(opened with { PhoneReady = true }, key); var saved = vault.Decrypt(again, password);
+    Check(saved.PhoneReady && saved with { PhoneReady = false } == data);
+    string Of(byte[] file, string name) => JsonNode.Parse(file)![name]!.GetValue<string>();
+    Check(Of(again, "Salt") == Of(encrypted, "Salt") && Of(again, "Nonce") != Of(encrypted, "Nonce") && Of(vault.Encrypt(opened, key), "Nonce") != Of(again, "Nonce"));
+    Throws<InvalidDataException>(() => vault.Decrypt(again, "wrong-password"));
+    key.Dispose(); Throws<ObjectDisposedException>(() => vault.Encrypt(opened, key));
+});
 Test("Wrong vault password fails closed", () => Throws<InvalidDataException>(() => vault.Decrypt(encrypted, "wrong-password")));
 Test("Ciphertext tampering fails authentication", () =>
 {

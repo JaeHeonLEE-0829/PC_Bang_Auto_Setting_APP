@@ -165,7 +165,7 @@ public sealed class SetupCoordinator
         phoneNotices++;
         string name = SetupCatalog.Steps.First(step => step.Id == id).Name;
         var problem = await tellPhone(vault, name, token);
-        Logged?.Invoke(problem ?? "자리를 비우신 것 같아 네이버 메일로도 알렸습니다.");
+        Logged?.Invoke(problem ?? "자리를 비우신 것 같아 네이버 메일로도 알렸습니다." + (vault.PhoneReady ? "" : " 휴대폰에 알림이 뜨려면 ‘휴대폰 알림 준비’를 한 번 해 두어야 합니다."));
     }
 
     /// <summary>A notice the user asked for, to see whether it reaches the phone.</summary>

@@ -21,6 +21,7 @@ public partial class MainWindow : Window
     private List<SessionJournal> recovered = [];
     private VaultData? vault;
     private byte[]? encryptedVault;
+    private VaultKey? vaultKey;
     private string? sourceVault;
     private bool busy, closeAllowed, cancellable;
     private CancellationTokenSource? cancellation;
@@ -81,13 +82,32 @@ public partial class MainWindow : Window
         attention.Show();
     }
 
-    private async void TryPhone(object sender, RoutedEventArgs e)
+    private bool phoneLater;
+    private void PhoneLater(object sender, RoutedEventArgs e) { phoneLater = true; RefreshButtons(); }
+
+    /// <summary>Leads through the phone notice and, once the user saw one, notes that in the vault for every other PC room.</summary>
+    private async void PreparePhone(object sender, RoutedEventArgs e)
     {
-        if (busy || vault == null) return;
-        SetBusy(true); string? problem;
-        try { problem = await coordinator.TryPhoneAsync(vault, CancellationToken.None); }
+        if (busy || vault is not { } current) return;
+        var guide = new PhoneGuideWindow(current, () => coordinator.TryPhoneAsync(current, CancellationToken.None)) { Owner = this };
+        guide.ShowDialog();
+        if (guide.Confirmed && !current.PhoneReady) await RememberPhoneAsync(current);
+    }
+
+    private async Task RememberPhoneAsync(VaultData current)
+    {
+        if (vaultKey == null || sourceVault == null) return;
+        SetBusy(true);
+        try
+        {
+            vault = current with { PhoneReady = true };
+            encryptedVault = new VaultService().Encrypt(vault, vaultKey);
+            await VaultService.WriteAtomicAsync(sourceVault, encryptedVault);
+            AppendLog("휴대폰 알림 준비를 마쳤습니다. 보관함에 기억해 두어 다른 피시방에서도 다시 하지 않아도 됩니다.");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        { AppendLog("휴대폰 알림 준비를 마쳤습니다. 보관함 파일에 쓸 수 없어 기억하지 못했습니다. 다음에 열 때 한 번 더 확인해 주세요."); }
         finally { SetBusy(false); }
-        MessageBox.Show(this, problem ?? "보관함의 네이버 아이디로 시험 메일을 보냈습니다.\n\n1분 안에 휴대폰에 알림이 뜨는지 확인해 주세요. 네이버 앱은 답장과 VIP 메일만 알려 줍니다. 처음 한 번 네이버 앱에서 이 메일을 열고 보낸사람을 눌러 ‘VIP지정’을 해 주세요. 메일이 없으면 스팸메일함을 확인해 주세요.", "휴대폰 알림 시험");
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
@@ -190,7 +210,11 @@ public partial class MainWindow : Window
         OpenVaultButton.IsEnabled = NewVaultButton.IsEnabled = !busy && !active;
         ExportButton.IsEnabled = !busy && encryptedVault != null;
         LockButton.IsEnabled = !busy && vault != null && !active;
-        PhoneButton.IsEnabled = !busy && PhoneNotice.Address(vault) != null;
+        PhoneButton.IsEnabled = !busy && vault != null;
+        PhoneButton.Content = vault?.PhoneReady == true ? "휴대폰 알림 ✓" : "휴대폰 알림 준비";
+        // Only to those who can use it, and never over another message in the same place.
+        PhoneBanner.Visibility = !busy && !phoneLater && vault is { PhoneReady: false } && PhoneNotice.Address(vault) != null &&
+            RecoveryBanner.Visibility != Visibility.Visible && UpdateBanner.Visibility != Visibility.Visible ? Visibility.Visible : Visibility.Collapsed;
         EditVaultButton.IsEnabled = vault != null && (!busy || coordinator.WaitingStepId != null);
         ResumeButton.IsEnabled = !busy && vault != null && !active && recovered.Count == 1;
         UsbButton.IsEnabled = !busy;
@@ -241,8 +265,8 @@ public partial class MainWindow : Window
             var service = new VaultService(); string password = prompt.Password; prompt.Clear();
             if (new FileInfo(picker.FileName).Length > 1_048_576) throw new InvalidDataException("보관함 파일이 너무 큽니다.");
             byte[] bytes = await File.ReadAllBytesAsync(picker.FileName);
-            var data = await Task.Run(() => service.Decrypt(bytes, password));
-            SetVault(data, bytes, picker.FileName);
+            var (data, key) = await Task.Run(() => service.Open(bytes, password));
+            SetVault(data, bytes, key, picker.FileName);
         }
         catch (InvalidDataException ex) { MessageBox.Show(this, ex.Message, "보관함 확인"); }
         catch { MessageBox.Show(this, "보관함 파일을 열 수 없습니다. 파일 위치와 권한을 확인해 주세요.", "보관함 확인"); }
@@ -252,10 +276,10 @@ public partial class MainWindow : Window
     private async void NewVault(object sender, RoutedEventArgs e)
     {
         var editor = new VaultEditor(this);
-        if (editor.ShowDialog() != true || editor.Encrypted == null || editor.Data == null) return;
+        if (editor.ShowDialog() != true || editor.Encrypted == null || editor.Data == null || editor.Key == null) return;
         var picker = new SaveFileDialog { AddToRecent = false, Filter = "암호화 보관함 (*.pcvault)|*.pcvault", FileName = "내세팅.pcvault", Title = "암호화 보관함 저장", AddExtension = true, DefaultExt = ".pcvault" };
         if (picker.ShowDialog(this) != true) return;
-        try { await VaultService.WriteAtomicAsync(picker.FileName, editor.Encrypted); SetVault(editor.Data, editor.Encrypted, picker.FileName); }
+        try { await VaultService.WriteAtomicAsync(picker.FileName, editor.Encrypted); SetVault(editor.Data, editor.Encrypted, editor.Key, picker.FileName); }
         catch { MessageBox.Show(this, "보관함을 저장하지 못했습니다. 쓰기 가능한 위치를 선택해 주세요.", "저장 실패"); }
     }
 
@@ -269,7 +293,7 @@ public partial class MainWindow : Window
         }
         var previous = vault;
         var editor = new VaultEditor(this, previous);
-        if (editor.ShowDialog() != true || editor.Encrypted == null || editor.Data == null) return;
+        if (editor.ShowDialog() != true || editor.Encrypted == null || editor.Data == null || editor.Key == null) return;
         SetBusy(true);
         try
         {
@@ -277,16 +301,17 @@ public partial class MainWindow : Window
             if (File.Exists(sourceVault)) File.Copy(sourceVault, sourceVault + ".bak", true);
             await VaultService.WriteAtomicAsync(sourceVault, editor.Encrypted);
             coordinator.UpdateVault(previous, editor.Data);
-            SetVault(editor.Data, editor.Encrypted, sourceVault);
+            SetVault(editor.Data, editor.Encrypted, editor.Key, sourceVault);
             AppendLog("비밀번호·주소를 수정했습니다. 이전 암호화 보관함은 .bak 파일로 보존했습니다. 미완료 항목 재시도를 눌러 주세요.");
         }
         catch (Exception ex) { MessageBox.Show(this, SetupCoordinator.SafeMessage(ex), "보관함 수정"); }
         finally { SetBusy(false); }
     }
 
-    private void SetVault(VaultData data, byte[] bytes, string path)
+    private void SetVault(VaultData data, byte[] bytes, VaultKey key, string path)
     {
-        vault = data; encryptedVault = bytes; sourceVault = path;
+        if (!ReferenceEquals(vaultKey, key)) vaultKey?.Dispose();
+        vault = data; encryptedVault = bytes; vaultKey = key; sourceVault = path;
         VaultTitle.Text = string.IsNullOrWhiteSpace(data.Name) ? "나의 피시방 세팅" : data.Name;
         VaultSubtitle.Text = path; VaultSubtitle.ToolTip = path;
         VaultBadge.Text = "열림"; VaultBadge.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(8, 127, 116));
@@ -305,7 +330,7 @@ public partial class MainWindow : Window
     private void LockVault(object sender, RoutedEventArgs e) => ClearVault();
     private void ClearVault()
     {
-        vault = null;
+        vault = null; vaultKey?.Dispose(); vaultKey = null;
         if (encryptedVault != null) CryptographicOperations.ZeroMemory(encryptedVault);
         encryptedVault = null;
         VaultTitle.Text = "보관함을 열어 시작하세요";
