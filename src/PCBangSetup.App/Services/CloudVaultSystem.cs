@@ -92,7 +92,14 @@ public class CloudVaultSystem(CloudVaultPaths paths)
 
     public virtual bool IsRunning() { var found = Running(); foreach (var process in found) process.Dispose(); return found.Count > 0; }
 
-    /// <summary>Ends CloudVault with what it started (rclone). Closing its window would only put it in the tray.</summary>
+    // CloudVault may run an rclone or ffmpeg that the PC already had, from another place.
+    private bool Own(string image) => image.StartsWith(paths.InstallFolder + "\\", StringComparison.OrdinalIgnoreCase) ||
+        Path.GetFileName(image).ToLowerInvariant() is "rclone.exe" or "ffmpeg.exe";
+
+    /// <summary>
+    /// Ends CloudVault with what it runs for itself (rclone), not with what the user opened from it. Closing its window would
+    /// only put it in the tray.
+    /// </summary>
     public virtual async Task StopAsync()
     {
         for (int pass = 0; pass < 5; pass++)
@@ -103,7 +110,7 @@ public class CloudVaultSystem(CloudVaultPaths paths)
                 using (process)
                     try
                     {
-                        process.Kill(true);
+                        ProcessTools.KillWithOwn(process, Own);
                         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
                         await process.WaitForExitAsync(limit.Token);
                     }

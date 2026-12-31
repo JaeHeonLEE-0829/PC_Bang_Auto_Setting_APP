@@ -12,6 +12,11 @@ namespace PCBangSetup.App.Services;
 public static class WinFsp
 {
     private const string Uninstall = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+    /// <summary>
+    /// Explorer, games and the PC room's own programs load a file of WinFsp as soon as they look at the network drives. Without
+    /// the last word Windows Installer closes every one of them, unasked, to replace or remove that file.
+    /// </summary>
+    public const string Quietly = " /qn /norestart MSIRESTARTMANAGERCONTROL=Disable";
     /// <summary>The file CloudVault itself looks for.</summary>
     public static bool Present => File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "WinFsp", "bin", "winfsp-x64.dll"));
 
@@ -20,13 +25,13 @@ public static class WinFsp
         // Held open from the check of its signature to the end, so that nobody can put another file in its place.
         using var hold = new FileStream(installer, FileMode.Open, FileAccess.Read, FileShare.Read);
         WindowsSecurity.VerifyPublisher(installer, "NAVIMATICS LLC");
-        await RunAsync("/i \"" + installer + "\" /qn /norestart");
+        await RunAsync("/i \"" + installer + "\"" + Quietly);
         if (!Present) throw new SetupException("WinFsp 설치를 확인하지 못했습니다.");
     }
 
     public static async Task UninstallAsync()
     {
-        if (Product() is { } product) await RunAsync("/x " + product + " /qn /norestart");
+        if (Product() is { } product) await RunAsync("/x " + product + Quietly);
         if (Present) throw new SetupException("WinFsp 제거가 끝나지 않았습니다. ‘해제 및 정리’를 다시 눌러 주세요.");
     }
 

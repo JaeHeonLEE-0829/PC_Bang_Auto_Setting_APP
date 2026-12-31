@@ -160,6 +160,49 @@ public static class ProcessTools
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) { return null; }
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct ProcessEntry { public uint Size, Usage, Id; public IntPtr Heap; public uint Module, Threads, Parent; public int Priority; public uint Flags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name; }
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern SafeFileHandle CreateToolhelp32Snapshot(uint flags, uint process);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool Process32FirstW(SafeFileHandle snapshot, ref ProcessEntry entry);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool Process32NextW(SafeFileHandle snapshot, ref ProcessEntry entry);
+
+    /// <summary>
+    /// Ends a program together with those of its children that <paramref name="own"/> knows by their image. Everything else it
+    /// opened, such as a game started from a web page, belongs to the user or the PC room and goes on.
+    /// </summary>
+    public static void KillWithOwn(Process process, Func<string, bool> own)
+    {
+        var children = new List<(int Id, int Parent)>();
+        using (var snapshot = CreateToolhelp32Snapshot(2, 0)) // TH32CS_SNAPPROCESS
+        {
+            var entry = new ProcessEntry { Size = (uint)Marshal.SizeOf<ProcessEntry>() };
+            if (!snapshot.IsInvalid)
+                for (bool more = Process32FirstW(snapshot, ref entry); more; more = Process32NextW(snapshot, ref entry)) children.Add(((int)entry.Id, (int)entry.Parent));
+        }
+        var found = new List<Process>();
+        void Collect(Process parent, int depth)
+        {
+            var started = parent.StartTime;
+            foreach (int id in children.Where(c => c.Parent == parent.Id && c.Id != parent.Id).Select(c => c.Id))
+                try
+                {
+                    var child = Process.GetProcessById(id);
+                    // An older process only carries the number of a parent that is long gone.
+                    if (child.StartTime < started || !own(ExecutablePath(child)) || depth > 8) { child.Dispose(); continue; }
+                    found.Add(child); Collect(child, depth + 1);
+                }
+                catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Win32Exception) { }
+        }
+        try
+        {
+            Collect(process, 0); process.Kill();
+            foreach (var child in found)
+                try { child.Kill(); }
+                catch (Exception ex) when (ex is InvalidOperationException or Win32Exception) { /* It ended with its parent. */ }
+        }
+        finally { foreach (var child in found) child.Dispose(); }
+    }
+
     public static async Task StopOwnedAsync(TrackedProcess tracked)
     {
         using var process = Match(tracked);
@@ -174,9 +217,8 @@ public static class ProcessTools
             }
             if (!process.HasExited)
             {
-                // AnyDesk children are discovered by their exact image path on the
-                // next cleanup pass. Do not kill another installed app it opened.
-                process.Kill(!Path.GetFileName(tracked.Executable).Equals("AnyDesk.exe", StringComparison.OrdinalIgnoreCase));
+                // Do not kill another installed app it opened.
+                KillWithOwn(process, image => image.Equals(tracked.Executable, StringComparison.OrdinalIgnoreCase));
                 await process.WaitForExitAsync();
             }
         }

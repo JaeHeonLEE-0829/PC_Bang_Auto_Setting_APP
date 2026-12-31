@@ -47,10 +47,12 @@ static class FullCycleProbe
             Expect("cloudVaultRuns", system.IsRunning());
             await TryDriveAsync(paths, system, setup, journal, Expect, Note);
             await File.WriteAllTextAsync(report + ".ready", ""); await Task.Delay(4000);
+            using var others = new Bystanders(); await others.ReadyAsync(); Expect("programHoldsWinFsp", others.Holding);
             var cleanup = Stopwatch.StartNew();
             var errors = await coordinator.CleanupAsync([journal]); result["cleanupSeconds"] = Math.Round(cleanup.Elapsed.TotalSeconds, 1);
             foreach (var error in errors) Note("LEFT: " + error);
             Expect("cleanupComplete", errors.Count == 0);
+            Expect("explorerUntouched", others.ExplorerUntouched); Expect("otherProgramUntouched", others.ProgramUntouched);
             Expect("lateFileSent", Directory.Exists(Cloud) && Directory.EnumerateFiles(Path.Combine(Cloud, "vault")).Count() == 3);
             Expect("driverGone", !WinFsp.Present); Expect("thumbnailsBack", ExplorerThumbnails.Shown); Expect("recentForgotten", !Recent().Any());
             if (Directory.Exists(Cloud)) Directory.Delete(Cloud, true);
@@ -79,12 +81,38 @@ static class FullCycleProbe
             await setup.PrepareAsync(journal, CloudVaultProbe.MadeUpConnection(), downloads, null, Progress, Note, () => { }, CancellationToken.None);
             await TryDriveAsync(paths, system, setup, journal, Expect, Note);
             var log = Path.Combine(paths.Profile, "logs", "app.log"); if (File.Exists(log)) File.Copy(log, report + ".app.log", true);
+            using var others = new Bystanders(); await others.ReadyAsync(); Expect("programHoldsWinFsp", others.Holding);
             foreach (var error in await setup.CleanupAsync(journal, downloads, Note, () => { })) { failures++; Note("LEFT: " + error); }
+            Expect("explorerUntouched", others.ExplorerUntouched); Expect("otherProgramUntouched", others.ProgramUntouched);
             Expect("lateFileSent", Directory.Exists(Cloud) && Directory.EnumerateFiles(Path.Combine(Cloud, "vault")).Count() == 3);
             Expect("driverGone", !WinFsp.Present); Expect("thumbnailsBack", ExplorerThumbnails.Shown); Expect("recentForgotten", !Recent().Any());
         }
         catch (Exception ex) { failures++; Note("FAILED: " + ex); }
         Note("failures " + failures); return failures;
+    }
+
+    /// <summary>
+    /// Stands in for the PC room's own programs: Explorer as it is, and a window of another program that holds WinFsp's file, as
+    /// games and management programs do. All of them have to be the same processes after the cleanup.
+    /// </summary>
+    private sealed class Bystanders : IDisposable
+    {
+        private readonly Process holder; private readonly List<(int Id, DateTime Started)> explorer = Explorers();
+        private static List<(int, DateTime)> Explorers() => Process.GetProcessesByName("explorer").Select(p => { using (p) return (p.Id, p.StartTime); }).OrderBy(p => p.Id).ToList();
+        public Bystanders()
+        {
+            string dll = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "WinFsp", "bin", "winfsp-x64.dll");
+            string script = "Add-Type -AssemblyName System.Windows.Forms; Add-Type -Name N -Namespace L -MemberDefinition '[DllImport(\"kernel32.dll\",CharSet=CharSet.Unicode)] public static extern IntPtr LoadLibraryW(string p);'; " +
+                $"if ([L.N]::LoadLibraryW('{dll}') -eq [IntPtr]::Zero) {{ exit 3 }}; $f = New-Object Windows.Forms.Form; $f.Text = 'pcbang program'; [Windows.Forms.Application]::Run($f)";
+            var info = new ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true };
+            foreach (var part in new[] { "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script)) }) info.ArgumentList.Add(part);
+            holder = Process.Start(info)!;
+        }
+        public bool Holding { get { holder.Refresh(); try { return !holder.HasExited && holder.Modules.Cast<ProcessModule>().Any(m => m.ModuleName.StartsWith("winfsp", StringComparison.OrdinalIgnoreCase)); } catch (System.ComponentModel.Win32Exception) { return false; } } }
+        public async Task ReadyAsync() { for (int i = 0; i < 240 && !Holding; i++) await Task.Delay(250); await Task.Delay(1000); }
+        public bool ExplorerUntouched => explorer.Count > 0 && Explorers().SequenceEqual(explorer);
+        public bool ProgramUntouched => !holder.HasExited;
+        public void Dispose() { if (!holder.HasExited) holder.Kill(); holder.Dispose(); }
     }
 
     private static readonly string Cloud = Path.Combine(Path.GetTempPath(), "pcbang-probe-cloud");

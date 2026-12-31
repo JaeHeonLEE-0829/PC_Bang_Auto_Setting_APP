@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -1640,6 +1641,23 @@ AsyncTest("Cleanup discovers multiple unrecorded AnyDesk images and preserves an
             if (!process.HasExited) { process.Kill(true); await process.WaitForExitAsync(); }
     }
 });
+AsyncTest("Stopping a program takes its own processes along and leaves a game that was started from it running", async () =>
+{
+    var area = Area(); string own = Path.Combine(area, "own.exe"), game = Path.Combine(area, "game.exe");
+    File.Copy(Path.Combine(Environment.SystemDirectory, "cmd.exe"), own); File.Copy(Path.Combine(Environment.SystemDirectory, "ping.exe"), game);
+    // own → own → game, as a browser, its helper and what a page started.
+    using var program = Process.Start(new ProcessStartInfo(own, $"/c \"\"{own}\" /c \"\"{game}\" -n 60 127.0.0.1\"\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true })!;
+    List<Process> Of(string image) => Process.GetProcessesByName(Path.GetFileNameWithoutExtension(image)).Where(p => { try { return ProcessTools.ExecutablePath(p).Equals(image, StringComparison.OrdinalIgnoreCase); } catch (System.ComponentModel.Win32Exception) { return false; } }).ToList();
+    try
+    {
+        for (int i = 0; i < 100 && Of(game).Count == 0; i++) await Task.Delay(50);
+        Check(Of(own).Count == 2 && Of(game).Count == 1, $"{Of(own).Count} {Of(game).Count}");
+        await ProcessTools.StopOwnedAsync(ProcessTools.Track(program)); await Task.Delay(300);
+        Check(program.HasExited && Of(own).Count == 0 && Of(game).Count == 1, $"{Of(own).Count} {Of(game).Count}");
+    }
+    finally { foreach (var left in Of(own).Concat(Of(game))) { left.Kill(); await left.WaitForExitAsync(); } }
+});
+Test("WinFsp is changed without closing the programs that hold its files", () => Check(WinFsp.Quietly.Contains("MSIRESTARTMANAGERCONTROL=Disable") && WinFsp.Quietly.Contains("/norestart")));
 AsyncTest("Cleanup process stopping rejects a reused PID identity and a different image", async () =>
 {
     var image = Path.Combine(Area(), "AnyDesk.exe"); File.Copy(Path.Combine(Environment.SystemDirectory, "ping.exe"), image);
