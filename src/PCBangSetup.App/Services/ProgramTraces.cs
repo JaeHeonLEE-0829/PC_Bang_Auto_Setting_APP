@@ -34,7 +34,15 @@ public static class ProgramTraces
         return folders.Any(f => even.Contains(f, StringComparison.OrdinalIgnoreCase) || odd.Contains(f, StringComparison.OrdinalIgnoreCase));
     }
 
-    /// <summary>Deletes the pictures the Windows 10 search keeps of a program that is gone.</summary>
+    /// <summary>Deletes what Windows keeps of a program's notifications, by the name it sent them under.</summary>
+    public static void ForgetNotifications(params string[] programs)
+    {
+        foreach (var kind in new[] { @"Notifications\Settings", @"PushNotifications\Backup" })
+            foreach (var program in programs)
+                Registry.CurrentUser.DeleteSubKeyTree(@"Software\Microsoft\Windows\CurrentVersion\" + kind + "\\" + program, false);
+    }
+
+    /// <summary>Deletes the pictures the Windows 10 search keeps of a program that is gone. A name may end in *.</summary>
     public static void ForgetSearchIcon(string localAppData, string program)
     {
         var packages = Path.Combine(localAppData, "Packages");
@@ -43,7 +51,7 @@ public static class ProgramTraces
         {
             var cache = Path.Combine(search, "LocalState", "AppIconCache");
             if (!Directory.Exists(cache)) continue;
-            foreach (var icon in Directory.EnumerateDirectories(cache).Select(size => Path.Combine(size, program)).Where(File.Exists))
+            foreach (var icon in Directory.EnumerateDirectories(cache).SelectMany(size => Directory.EnumerateFiles(size, program)).ToArray())
                 try { File.Delete(icon); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
     }

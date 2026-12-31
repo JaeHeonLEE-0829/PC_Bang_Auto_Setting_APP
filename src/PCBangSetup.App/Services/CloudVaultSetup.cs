@@ -282,7 +282,8 @@ public sealed class CloudVaultSetup(CloudVaultPaths paths, CloudVaultSystem syst
             await PathSafety.DeleteTreeAsync(paths.Local, "Programs\\CloudVault");
             RemoveIfEmpty(Path.Combine(paths.Local, "Programs"));
             await PathSafety.DeleteTreeAsync(paths.Local, "cloudvault-updater");
-            ProgramTraces.ForgetSearchIcon(paths.Local, "local_cloudvault");
+            foreach (var name in new[] { "local_cloudvault", "electron_app_CloudVault*" }) ProgramTraces.ForgetSearchIcon(paths.Local, name);
+            system.ForgetNotifications();
             // The Explorer menu's file, which Explorer may still have open; nothing of the user's is in it.
             try { PathSafety.DeleteTree(paths.Local, "CloudVault"); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { log("탐색기가 쓰고 있는 CloudVault 메뉴 파일 하나가 남았습니다: " + Path.Combine(paths.Local, "CloudVault")); }

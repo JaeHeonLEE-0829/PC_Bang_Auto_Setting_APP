@@ -13,6 +13,7 @@ if (args.Length == 2 && args[0] == "--probe-progress-overlay") return await Prog
 if (args.Length == 2 && args[0] == "--probe-cloudvault-step") return await CloudVaultProbe.RunAsync(args[1]);
 
 if (args.Length == 2 && args[0] == "--probe-full-cycle") return await FullCycleProbe.RunAsync(args[1]);
+if (args.Length == 2 && args[0] == "--probe-drive") return await FullCycleProbe.RunDriveAsync(args[1]);
 
 if (args.Length == 1 && args[0] == "--probe-semantic-v16") return await SemanticBrowserProbe.RunAsync();
 if (args.Length == 2 && args[0] == "--cleanup-semantic-probe") return await SemanticBrowserProbe.CleanupAsync(args[1]);

@@ -34,6 +34,7 @@ static class CloudVaultTests
         public override Task InstallWinFspAsync(string installer)
         { Calls.Add("driver"); Check(File.Exists(installer)); if (RefusesWinFsp) throw new SetupException("synthetic refusal"); WinFsp = true; return Task.CompletedTask; }
         public override Task UninstallWinFspAsync() { Calls.Add("remove driver"); if (RefusesWinFsp) throw new SetupException("synthetic refusal"); WinFsp = false; return Task.CompletedTask; }
+        public override void ForgetNotifications() => Calls.Add("notifications");
         public override string? FreeDrive() => Letter;
         public override bool DriveReady(string drive) => Running && !NoDrive && WinFsp && JsonNode.Parse(File.ReadAllText(Paths.Settings))!["autoMount"]?.GetValue<bool>() == true;
         public override bool ExplorerThumbnailsShown { get => Thumbnails; set => Thumbnails = value; }
@@ -271,7 +272,7 @@ static class CloudVaultTests
             Check(!Directory.Exists(b.Paths.InstallFolder) && !Directory.Exists(b.Paths.Profile) && !Directory.Exists(b.Paths.Cache) && !File.Exists(b.Paths.Rclone) && !Directory.Exists(Path.Combine(b.Paths.Local, "cloudvault-updater")));
             Check(Directory.GetFiles(Path.Combine(b.Paths.Roaming, "rclone")).Select(Path.GetFileName).Order().SequenceEqual(["notes.txt", "rclone.conf.mine"]));
             Check(File.Exists(other) && File.Exists(app) && !Directory.Exists(Path.Combine(b.Paths.Local, "Microsoft", "WinGet", "Links")));
-            Check(b.System.Calls.SequenceEqual(["install", "start", "stop", "uninstall"]) && b.Journal.CloudVault is { OwnsInstallation: false, OwnsProfile: false, OwnsRcloneConfig: false, OwnsRclone: false, OwnsCache: false });
+            Check(b.System.Calls.SequenceEqual(["install", "start", "stop", "uninstall", "notifications"]) && b.Journal.CloudVault is { OwnsInstallation: false, OwnsProfile: false, OwnsRcloneConfig: false, OwnsRclone: false, OwnsCache: false });
             b.System.Calls.Clear(); Check((await b.Clean()).Count == 0 && b.System.Calls.Count == 0);
         });
         asyncTest("A failed CloudVault removal keeps its record and still deletes the sign-in", async () =>

@@ -62,6 +62,31 @@ static class FullCycleProbe
         return failures == 0 ? 0 : 1;
     }
 
+    /// <summary>Only CloudVault and its drive, for a closer look at them: the same guard, the same stand-in for Google Drive.</summary>
+    public static async Task<int> RunDriveAsync(string report)
+    {
+        var paths = CloudVaultPaths.Current;
+        if (WinFsp.Present || Directory.Exists(paths.InstallFolder) || Directory.Exists(paths.Profile) || File.Exists(paths.RcloneConfig) || File.Exists(paths.Rclone)) { Console.WriteLine("REFUSED: this PC has one of the programs already."); return 2; }
+        int failures = 0; var clock = Stopwatch.StartNew(); var lines = new List<string>();
+        void Note(string text) { lines.Add($"{clock.Elapsed.TotalSeconds:0.0} {text}"); File.WriteAllLines(report, lines); }
+        void Expect(string name, bool value) { if (!value) failures++; Note((value ? "ok " : "NOT AS EXPECTED ") + name); }
+        var root = Path.Combine(Path.GetTempPath(), "pcbang-drive-probe"); string downloads = Path.Combine(root, "Downloads"); Directory.CreateDirectory(downloads);
+        var http = CloudVaultProbe.Http(); var system = new CloudVaultSystem(paths); var journal = new SessionJournal();
+        var setup = new CloudVaultSetup(paths, system, new OfficialDownloads(http), new GoogleDriveSignIn(http)) { HiddenListLimit = TimeSpan.FromSeconds(1), DriveLimit = TimeSpan.FromSeconds(1) };
+        try
+        {
+            string last = ""; void Progress(string text) { if (!text.Contains('%') && text != last) Note(last = text); }
+            await setup.PrepareAsync(journal, CloudVaultProbe.MadeUpConnection(), downloads, null, Progress, Note, () => { }, CancellationToken.None);
+            await TryDriveAsync(paths, system, setup, journal, Expect, Note);
+            var log = Path.Combine(paths.Profile, "logs", "app.log"); if (File.Exists(log)) File.Copy(log, report + ".app.log", true);
+            foreach (var error in await setup.CleanupAsync(journal, downloads, Note, () => { })) { failures++; Note("LEFT: " + error); }
+            Expect("lateFileSent", Directory.Exists(Cloud) && Directory.EnumerateFiles(Path.Combine(Cloud, "vault")).Count() == 2);
+            Expect("driverGone", !WinFsp.Present); Expect("thumbnailsBack", ExplorerThumbnails.Shown); Expect("recentForgotten", !Recent().Any());
+        }
+        catch (Exception ex) { failures++; Note("FAILED: " + ex); }
+        Note("failures " + failures); return failures;
+    }
+
     private static readonly string Cloud = Path.Combine(Path.GetTempPath(), "pcbang-probe-cloud");
     private static IEnumerable<string> Recent() => Directory.EnumerateFiles(Environment.GetFolderPath(Environment.SpecialFolder.Recent), "drive note*.lnk");
 
