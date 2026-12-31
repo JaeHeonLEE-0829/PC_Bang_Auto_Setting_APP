@@ -3,7 +3,7 @@ using System.Text.RegularExpressions;
 
 namespace PCBangSetup.App.Services;
 
-public enum BrowserRule { WorkflowV1, AddressV1, GoogleIdentifierV1, GooglePasswordV1, NaverIdentifierV1, NaverPasswordV1, GoogleAccountChoiceV1, StoreAddV1, ExtensionConfirmV1, AccountEvidenceV1 }
+public enum BrowserRule { WorkflowV1, AddressV1, GoogleIdentifierV1, GooglePasswordV1, NaverIdentifierV1, NaverPasswordV1, GoogleAccountChoiceV1, StoreAddV1, ExtensionConfirmV1, AccountEvidenceV1, PostLoginOfferV1 }
 public enum SemanticRole { Other, Edit, ComboBox, Button, Link, MenuItem }
 public enum SelectionState { Missing, Unique, Ambiguous }
 public enum AutomationFailure { None, MissingCandidate, AmbiguousCandidates, UnsupportedStructure, Timeout, Challenge, AutomationBlocked, UnsafeTarget, ScreenReplaced, UserActionRequired }

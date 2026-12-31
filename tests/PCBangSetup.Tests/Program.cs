@@ -568,6 +568,40 @@ AsyncTest("Retries and resumed setup reuse both existing viewing tabs without re
         await browser.Ensure(purpose);
     Check(browser.Urls.Count == 3 && browser.Navigations == 0 && browser.Urls["youtube"].EndsWith("v=example"));
 });
+Test("Offers after a sign-in are declined on their own pages only and never on a verification", () =>
+{
+    const string recovery = "https://gds.google.com/web/recoveryoptions?cardIndex=0&continue=https://www.youtube.com/";
+    Check(PostLoginOffers.Host(true, recovery) == "gds.google.com" && ServiceTabRouter.MatchesAddress(BrowserTabPurpose.YouTube, recovery));
+    Check(PostLoginOffers.Host(true, "https://accounts.google.com/v3/signin/speedbump/passkeyenrollment?x=1") == "accounts.google.com");
+    Check(PostLoginOffers.Host(true, "https://myaccount.google.com/interstitials/birthday") == "myaccount.google.com");
+    Check(PostLoginOffers.Host(false, "https://nid.naver.com/login/ext/deviceConfirm.naver") == "nid.naver.com");
+    foreach (var other in new[] { "https://accounts.google.com/v3/signin/challenge/totp", "https://accounts.google.com/v3/signin/identifier?continue=/speedbump/", "https://myaccount.google.com/", "https://myaccount.google.com/security",
+        "https://www.youtube.com/", "http://gds.google.com/web/recoveryoptions", "https://gds.google.com.evil.test/web/recoveryoptions", "" })
+        Check(PostLoginOffers.Host(true, other) == null, other);
+    Check(PostLoginOffers.Host(false, recovery) == null);
+    foreach (var name in new[] { "취소", " 나중에\n", "건너뛰기", "Not now", "Cancel" }) Check(PostLoginOffers.IsDecline("gds.google.com", name), name);
+    foreach (var name in new[] { "저장", "계속", "확인", "Save", "Continue", "취소 및 저장", "" }) Check(!PostLoginOffers.IsDecline("gds.google.com", name), name);
+    Check(PostLoginOffers.IsDecline("accounts.google.com", "나중에") && !PostLoginOffers.IsDecline("accounts.google.com", "취소"));
+    Check(PostLoginOffers.IsDecline("nid.naver.com", "등록안함") && !PostLoginOffers.IsDecline("nid.naver.com", "등록") && !PostLoginOffers.IsDecline("nid.naver.com", "취소") && !PostLoginOffers.IsDecline("nid.naver.com", "변경하기"));
+});
+Test("An offer that stays is left once by its address and a page of the sign-in itself never is", () =>
+{
+    var now = DateTime.UtcNow; const string first = "https://gds.google.com/web/recoveryoptions?cardIndex=0", second = "https://gds.google.com/web/homeaddress";
+    var offers = new PostLoginOffers();
+    Check(offers.Next(null, "https://www.youtube.com/", true, now) == OfferStep.None);
+    Check(offers.Next("gds.google.com", first, true, now) == OfferStep.Decline);
+    Check(offers.Next("gds.google.com", first, true, now.AddSeconds(1)) == OfferStep.None, "The page gets time to change");
+    Check(offers.Next("gds.google.com", second, true, now.AddSeconds(4)) == OfferStep.Decline, "Next card");
+    Check(offers.Next("gds.google.com", second, true, now.AddSeconds(8)) == OfferStep.Decline);
+    Check(offers.Next("gds.google.com", second, true, now.AddSeconds(12)) == OfferStep.Leave);
+    Check(offers.Next("gds.google.com", second, true, now.AddSeconds(60)) == OfferStep.None, "Only once");
+    offers = new();
+    Check(offers.Next("gds.google.com", first, false, now) == OfferStep.None, "Still loading");
+    Check(offers.Next("gds.google.com", first, false, now.AddSeconds(4)) == OfferStep.Leave);
+    offers = new();
+    for (int i = 0; i < 10; i++) Check(offers.Next("nid.naver.com", "https://nid.naver.com/2fa", false, now.AddSeconds(i * 4)) == OfferStep.None);
+    for (int i = 0; i < 10; i++) Check(offers.Next("accounts.google.com", "https://accounts.google.com/v3/signin/speedbump/x", i < 2, now.AddSeconds(60 + i * 4)) == (i < 2 ? OfferStep.Decline : OfferStep.None));
+});
 AsyncTest("A pending Google challenge and a Naver login page are preserved in their own tabs", async () =>
 {
     var browser = new TabTestBrowser("challenge", "로그인 - Google 계정", "https://accounts.google.com/v3/signin/challenge/totp");

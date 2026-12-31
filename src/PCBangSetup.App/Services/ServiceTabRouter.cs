@@ -18,7 +18,8 @@ public static class ServiceTabRouter
     public static bool MatchesAddress(BrowserTabPurpose purpose, string address) => purpose switch
     {
         BrowserTabPurpose.Chzzk => BrowserDetection.IsServiceAddress(false, address) || BrowserDetection.IsAuthenticationAddress(false, address),
-        BrowserTabPurpose.YouTube => BrowserDetection.IsServiceAddress(true, address) || BrowserDetection.IsAuthenticationAddress(true, address),
+        BrowserTabPurpose.YouTube => BrowserDetection.IsServiceAddress(true, address) || BrowserDetection.IsAuthenticationAddress(true, address) ||
+            PostLoginOffers.Host(true, address) != null,
         BrowserTabPurpose.Settings => BrowserSettingsRules.IsSettingsAddress(address),
         _ => BrowserAutomation.IsTrustedAddress(address, "chromewebstore.google.com")
     };
@@ -26,7 +27,7 @@ public static class ServiceTabRouter
     private static bool MatchesTitle(BrowserTabPurpose purpose, string title) => (purpose switch
     {
         BrowserTabPurpose.Chzzk => new[] { "치지직", "CHZZK", "네이버", "NAVER" },
-        BrowserTabPurpose.YouTube => new[] { "YouTube", "Google" },
+        BrowserTabPurpose.YouTube => new[] { "YouTube", "Google", "Account Recovery", "계정 복구" },
         BrowserTabPurpose.Settings => new[] { "설정", "Settings" },
         _ => new[] { "Chrome 웹 스토어", "Chrome 웹스토어", "Chrome Web Store" }
     }).Any(name => title.Contains(name, StringComparison.OrdinalIgnoreCase));

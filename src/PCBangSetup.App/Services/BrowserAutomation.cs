@@ -10,6 +10,9 @@ namespace PCBangSetup.App.Services;
 /// No WebDriver, remote debugging endpoint, clipboard or cookie migration is used.</summary>
 public sealed partial class BrowserAutomation(SessionJournal journal, JournalStore store, Action<string>? report = null)
 {
+    /// <summary>Opens the sign-in form, or passes a browser that is signed in already straight on to YouTube.</summary>
+    private const string YouTubeSignIn = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F";
+    private readonly PostLoginOffers offers = new();
     private IntPtr window;
     private string Profile => PathSafety.Child(store.SessionPath(journal), "Profile");
     private readonly Dictionary<(BrowserRule, AutomationFailure, int), int> diagnosticCounts = new();
@@ -546,7 +549,7 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
                 // Retry a still-unsubmitted login on the current Google page. A signed-out
                 // service page must return to the form instead of being treated as a challenge.
                 if (!await Task.Run(() => On("accounts.google.com"), ct))
-                    await NavigateAsync("https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F", ct);
+                    await NavigateAsync(YouTubeSignIn, ct);
                 SavePhase(-1);
                 await Task.Run(() =>
                 {
@@ -662,22 +665,30 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
     {
         if (navigateToService && allowFocus) await EnsureServiceTabAsync(google, token);
         bool submitted = journal.LoginPhases.GetValueOrDefault(google ? "google" : "naver") >= 2;
-        int withoutSignIn = 0;
+        int withoutSignIn = 0, signedOut = 0; bool passedOn = false;
         for (int attempt = 0; attempt < 8; attempt++)
         {
             token.ThrowIfCancellationRequested();
             try
             {
+                var offer = OfferStep.None;
                 bool detected = await Task.Run(() =>
                 {
                     var address = Address(allowFocus);
+                    if (submitted && PostLoginOffers.Host(google, address) is { } host) { offer = AnswerOffer(host, address); return false; }
                     if (!BrowserDetection.IsServiceAddress(google, address)) return false;
                     var root = Root();
                     var controls = LoginControls(root, google);
                     if (BrowserDetection.HasLoginEvidence(google, address, controls)) return true;
+                    signedOut = submitted && BrowserDetection.HasSignInAction(controls) ? signedOut + 1 : 0;
                     withoutSignIn = submitted && BrowserDetection.ShowsNoSignIn(google, address, controls) ? withoutSignIn + 1 : 0;
                     return withoutSignIn >= 5;
                 }, token);
+                if (offer == OfferStep.Leave) await NavigateAsync(YouTubeSignIn, token);
+                if (offer != OfferStep.None) { attempt = 0; await Task.Delay(500, token); continue; }
+                // A sign-in that was interrupted before its last step left Google signed in and YouTube not.
+                if (google && navigateToService && allowFocus && !passedOn && signedOut >= 3)
+                { passedOn = true; attempt = 0; await NavigateAsync(YouTubeSignIn, token); continue; }
                 if (detected)
                 {
                     Diagnose(AutomationStage.LoginEvidence, BrowserRule.AccountEvidenceV1, AutomationFailure.None, 1);
@@ -692,6 +703,19 @@ public sealed partial class BrowserAutomation(SessionJournal journal, JournalSto
             if (attempt < 7) await Task.Delay(500, token);
         }
         return false;
+    }
+
+    /// <summary>Declines an offer of the service after this session's own sign-in. It needs neither the mouse nor the keyboard.</summary>
+    private OfferStep AnswerOffer(string host, string address)
+    {
+        var decline = new[] { ControlType.Button, ControlType.Hyperlink }.SelectMany(type => Elements(Root(), type, visibleOnly: false))
+            .FirstOrDefault(e => e.Current.IsEnabled && PostLoginOffers.IsDecline(host, e.Current.Name) && InAllowedDocument(e, host));
+        var step = offers.Next(host, address, decline != null, DateTime.UtcNow);
+        if (step == OfferStep.None) return step;
+        Diagnose(AutomationStage.LoginWait, BrowserRule.PostLoginOfferV1, AutomationFailure.None, decline == null ? 0 : 1);
+        if (step == OfferStep.Decline && !Invoke(decline)) return OfferStep.None;
+        report?.Invoke("로그인 직후의 계정 설정 안내 화면을 저장하지 않고 넘겼습니다.");
+        return step;
     }
 
     // Opt-in support probes use exactly the same allowlisted schema as persistent diagnostics.
