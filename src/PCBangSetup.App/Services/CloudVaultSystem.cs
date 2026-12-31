@@ -73,6 +73,19 @@ public class CloudVaultSystem(CloudVaultPaths paths)
         using var process = IsRunning() ? ProcessTools.Start(paths.Executable, "--previews-off", "--lowered") : ProcessTools.Start(paths.Executable, "--previews-off");
     }
 
+    public virtual bool HasWinFsp() => WinFsp.Present;
+    public virtual Task InstallWinFspAsync(string installer) => WinFsp.InstallAsync(installer);
+    public virtual Task UninstallWinFspAsync() => WinFsp.UninstallAsync();
+    /// <summary>CloudVault's usual X:, or another letter where a PC room uses that one itself.</summary>
+    public virtual string? FreeDrive()
+    {
+        var used = DriveInfo.GetDrives().Select(d => char.ToUpperInvariant(d.Name[0])).ToHashSet();
+        return "XWVUTSRQYZPON".Where(c => !used.Contains(c)).Select(c => c + ":").FirstOrDefault();
+    }
+    public virtual bool DriveReady(string drive) => Directory.Exists(drive + "\\");
+    public virtual bool ExplorerThumbnailsShown { get => ExplorerThumbnails.Shown; set => ExplorerThumbnails.Shown = value; }
+    public virtual DriveTraces Traces => DriveTraces.Current;
+
     public virtual bool IsRunning() { var found = Running(); foreach (var process in found) process.Dispose(); return found.Count > 0; }
 
     /// <summary>Ends CloudVault with what it started (rclone). Closing its window would only put it in the tray.</summary>

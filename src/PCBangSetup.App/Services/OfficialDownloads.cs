@@ -44,6 +44,10 @@ public sealed class OfficialDownloads
     public Task<string> RcloneAsync(string folder, Action<string> progress, CancellationToken token) =>
         GitHubAssetAsync("rclone/rclone", @"^rclone-v\d+\.\d+\.\d+-windows-amd64\.zip$", "rclone", folder, progress, token);
 
+    /// <summary>WinFsp, the driver rclone needs for a drive letter, as its official Windows Installer package.</summary>
+    public Task<string> WinFspAsync(string folder, Action<string> progress, CancellationToken token) =>
+        GitHubAssetAsync("winfsp/winfsp", @"^winfsp-\d+\.\d+\.\d+\.msi$", "WinFsp", folder, progress, token);
+
     /// <summary>The one matching file of a repository's latest release, checked against the SHA-256 GitHub states for it.</summary>
     private async Task<string> GitHubAssetAsync(string repository, string pattern, string product, string folder, Action<string> progress, CancellationToken token)
     {

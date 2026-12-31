@@ -242,8 +242,8 @@ public sealed class SetupCoordinator
             case "cloudvault":
                 if (vault.CloudVault == null)
                 { Update(id, StepState.Skipped, "보관함에 CloudVault 연결이 없습니다. 집 PC에서 ‘비밀번호·주소 수정’의 ‘이 PC의 CloudVault 연결 가져오기’로 등록할 수 있습니다."); break; }
-                await PrepareCloudVaultAsync(vault.CloudVault, token);
-                Update(id, StepState.Completed, "설치 · Google 연결 확인 · 썸네일과 미리보기 모두 꺼짐"); break;
+                var drive = await PrepareCloudVaultAsync(vault.CloudVault, token);
+                Update(id, StepState.Completed, "설치 · Google 연결 확인 · 썸네일과 미리보기 모두 꺼짐 · " + (drive == null ? "드라이브 연결 안 됨" : drive + " 연결")); break;
             case "anydesk":
                 await PrepareAnyDeskAsync(vault.AnyDeskAddress, vault.AnyDeskPassword, vault.AnyDeskRememberLogin, token);
                 Update(id, StepState.Completed, !Journal!.AnyDeskConnectionRequested ? "AnyDesk 준비 완료 · 자동 연결 사용 안 함"
@@ -304,7 +304,7 @@ public sealed class SetupCoordinator
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException) { /* The browser itself is open. */ }
     }
 
-    private async Task PrepareCloudVaultAsync(CloudVaultConnection connection, CancellationToken token)
+    private async Task<string?> PrepareCloudVaultAsync(CloudVaultConnection connection, CancellationToken token)
     {
         var j = Journal!;
         // Google's page opens as a tab of the dedicated browser, where the user is signed in and answers it.
@@ -314,7 +314,7 @@ public sealed class SetupCoordinator
             await browser.StartAsync(ct);
             using var process = ProcessTools.Start(j.BraveExecutable, "--user-data-dir=" + Path.Combine(store.SessionPath(j), "Profile"), url);
         };
-        await cloudVault.PrepareAsync(j, connection, Path.Combine(store.SessionPath(j), "Downloads"), open,
+        return await cloudVault.PrepareAsync(j, connection, Path.Combine(store.SessionPath(j), "Downloads"), open,
             m => Updated?.Invoke(new StepUpdate("cloudvault", StepState.Running, m)), m => Logged?.Invoke(m), () => store.Save(j), token);
     }
 
@@ -414,13 +414,13 @@ public sealed class SetupCoordinator
             }
             var folders = new List<string> { root };
             if (session.CloudVault is { OwnsInstallation: true }) folders.Add(cloudVault.InstallFolder);
-            try { localErrors.AddRange(await cloudVault.CleanupAsync(session, m => Logged?.Invoke(m), () => store.Save(session))); }
+            try { localErrors.AddRange(await cloudVault.CleanupAsync(session, Path.Combine(root, "Downloads"), m => Logged?.Invoke(m), () => store.Save(session))); }
             catch (Exception ex) { localErrors.Add("CloudVault 정리: " + SafeMessage(ex)); }
             try { await RemoveOwnedBraveAsync(session); }
             catch (Exception ex) { localErrors.Add("Brave 제거: " + SafeMessage(ex)); }
-            foreach (var relative in new[] { "Profile", "Downloads", "Brave", "Brave.part" })
+            foreach (var relative in new[] { "Profile", "Downloads", "Brave", "Brave.part", CloudVaultSetup.MenuFolder })
             {
-                if (relative == "Downloads" && anyDeskStillRunning) continue;
+                if (relative == "Downloads" && anyDeskStillRunning || relative == CloudVaultSetup.MenuFolder && session.CloudVault?.Drive != null) continue;
                 try { await PathSafety.DeleteTreeAsync(root, relative); }
                 catch (Exception ex) { localErrors.Add(relative + " 정리: " + SafeMessage(ex)); }
             }

@@ -95,7 +95,7 @@ static class CloudVaultProbe
             await Task.Delay(5000); var instances = MainInstances(); result["instances"] = new JsonArray(instances.Select(i => (JsonNode)i).ToArray()); Expect("oneInstance", instances.Length == 1);
             await File.WriteAllTextAsync(report + ".ready", "");
             await Task.Delay(6000); // For the screenshot.
-            clock.Restart(); var errors = await setup.CleanupAsync(journal, Note, () => store.Save(journal)); result["cleanupSeconds"] = Math.Round(clock.Elapsed.TotalSeconds, 1);
+            clock.Restart(); var errors = await setup.CleanupAsync(journal, Path.Combine(store.SessionPath(journal), "Downloads"), Note, () => store.Save(journal)); result["cleanupSeconds"] = Math.Round(clock.Elapsed.TotalSeconds, 1);
             foreach (var error in errors) Note("LEFT: " + error);
             Expect("cleanupComplete", errors.Count == 0 && !system.IsRunning());
             foreach (var (name, path) in new[] { ("install", paths.InstallFolder), ("profile", paths.Profile), ("rcloneConfig", Path.GetDirectoryName(paths.RcloneConfig)!), ("rclone", paths.Rclone), ("cache", paths.Cache),

@@ -20,8 +20,11 @@ public sealed class CloudVaultSetup(CloudVaultPaths paths, CloudVaultSystem syst
     public TimeSpan SignInLimit { get; init; } = TimeSpan.FromMinutes(5);
     public TimeSpan StartLimit { get; init; } = TimeSpan.FromSeconds(40);
     public TimeSpan HiddenListLimit { get; init; } = TimeSpan.FromSeconds(20);
+    public TimeSpan DriveLimit { get; init; } = TimeSpan.FromSeconds(30);
+    public TimeSpan SendLimit { get; init; } = TimeSpan.FromSeconds(60);
 
-    public async Task PrepareAsync(SessionJournal journal, CloudVaultConnection wanted, string downloadFolder, Func<string, CancellationToken, Task>? openInBrowser,
+    /// <summary>Returns the drive letter the vault is on, or null where it could not be given one.</summary>
+    public async Task<string?> PrepareAsync(SessionJournal journal, CloudVaultConnection wanted, string downloadFolder, Func<string, CancellationToken, Task>? openInBrowser,
         Action<string> progress, Action<string> log, Action checkpoint, CancellationToken token)
     {
         try { wanted.Validate(); } catch (InvalidDataException ex) { throw new SetupException(ex.Message); }
@@ -37,6 +40,9 @@ public sealed class CloudVaultSetup(CloudVaultPaths paths, CloudVaultSystem syst
         var connection = await SignedInAsync(present?.SameVault(wanted) == true ? present : wanted, wanted, foreignConfig, openInBrowser, progress, log, token);
 
         await InstallAsync(mine, downloadFolder, progress, log, checkpoint, token);
+        bool newDriver = await AddDriverAsync(mine, downloadFolder, progress, log, checkpoint, token);
+        // CloudVault connects its drive when it starts.
+        if (newDriver && mine.OwnsInstallation && !foreignProfile && system.IsRunning()) await system.StopAsync();
 
         // From here on the sign-in is on this PC, until the cleanup.
         if (!foreignConfig && (present == null || !CloudVaultConnection.Same(present, connection)))
@@ -52,8 +58,10 @@ public sealed class CloudVaultSetup(CloudVaultPaths paths, CloudVaultSystem syst
         }
         if (!foreignProfile)
         {
-            mine.OwnsProfile = true; checkpoint();
-            if (!system.IsRunning()) WriteSettings(connection);
+            mine.OwnsProfile = true;
+            if (system.HasWinFsp()) mine.Drive ??= system.FreeDrive();
+            checkpoint();
+            if (!system.IsRunning()) WriteSettings(connection, system.HasWinFsp() ? mine.Drive : null);
         }
         else if (!PreviewsOff() && mine.Previews == null && ReadSettings() is { } before)
         {
@@ -61,6 +69,13 @@ public sealed class CloudVaultSetup(CloudVaultPaths paths, CloudVaultSystem syst
             mine.Previews = new(Value<string>(ui, "preview"), Flag(ui, "folderPreviews"), Flag(ui, "thumbnails")); checkpoint();
         }
 
+        var drive = foreignProfile || !system.HasWinFsp() ? null : mine.Drive;
+        if (drive != null)
+        {
+            system.Traces.Keep(MenuBackup(downloadFolder));
+            if (!mine.HidExplorerThumbnails && system.ExplorerThumbnailsShown)
+            { mine.HidExplorerThumbnails = true; checkpoint(); system.ExplorerThumbnailsShown = false; }
+        }
         progress("CloudVault를 미리보기가 모두 꺼진 상태로 켜고 있습니다.");
         system.StartWithoutPreviews();
         var until = DateTime.UtcNow + StartLimit;
@@ -79,6 +94,49 @@ public sealed class CloudVaultSetup(CloudVaultPaths paths, CloudVaultSystem syst
         while (!HiddenListTaken() && DateTime.UtcNow < until) await Task.Delay(200, token);
         log(HiddenListTaken() ? "숨긴 목록을 받았습니다. 집에서 숨긴 파일은 이 PC에서도 보이지 않습니다."
             : "숨긴 목록을 아직 받지 못했습니다. 받을 때까지 CloudVault가 보관함의 파일 이름을 보여 주지 않습니다.");
+        if (drive == null) return null;
+        progress($"보관함을 {drive} 드라이브로 연결하고 있습니다.");
+        until = DateTime.UtcNow + DriveLimit;
+        while (!system.DriveReady(drive) && DateTime.UtcNow < until) await Task.Delay(200, token);
+        if (!system.DriveReady(drive)) { log($"{drive} 드라이브가 아직 연결되지 않았습니다. CloudVault의 보관함 화면에서 ‘연결’을 눌러 주세요."); return null; }
+        log($"보관함을 {drive} 드라이브로 연결했습니다. CloudVault에서 숨긴 항목도 탐색기의 {drive} 에서는 보입니다. 탐색기 썸네일은 정리할 때까지 꺼 둡니다.");
+        return drive;
+    }
+
+    /// <summary>In the session folder, beside the downloads: those are deleted even while files still wait to be sent.</summary>
+    public const string MenuFolder = "TaskbarMenus";
+    private static string MenuBackup(string downloadFolder) => Path.Combine(Path.GetDirectoryName(downloadFolder)!, MenuFolder);
+
+    /// <summary>Adds WinFsp where it is missing. True when it is new; a refusal costs only the drive letter.</summary>
+    private async Task<bool> AddDriverAsync(CloudVaultChanges mine, string downloadFolder, Action<string> progress, Action<string> log, Action checkpoint, CancellationToken token)
+    {
+        if (system.HasWinFsp()) return false;
+        try
+        {
+            var installer = await downloads.WinFspAsync(downloadFolder, progress, token);
+            progress("드라이브 연결에 필요한 WinFsp를 설치하고 있습니다. Windows가 물으면 ‘예’를 눌러 주세요.");
+            mine.OwnsWinFsp = true; checkpoint();
+            await system.InstallWinFspAsync(installer);
+            log("드라이브 연결에 필요한 WinFsp를 설치했습니다. 정리할 때 함께 제거합니다.");
+            return true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !token.IsCancellationRequested)
+        {
+            if (!system.HasWinFsp()) mine.OwnsWinFsp = false;
+            checkpoint();
+            log("보관함을 드라이브로 연결하지 못합니다: " + SetupCoordinator.SafeMessage(ex) + " 올리기와 내려받기는 쓸 수 있지만 파일을 바로 열 수는 없습니다.");
+            return false;
+        }
+    }
+
+    /// <summary>Files put on the drive that rclone has not sent to Google Drive yet: gone for good once its folder is deleted.</summary>
+    public int WaitingFiles()
+    {
+        var notes = Path.Combine(paths.Cache, "vfsMeta");
+        if (!Directory.Exists(notes)) return 0;
+        // A note that cannot be read counts as waiting: a wrong "sent" would cost the user the file.
+        try { return Directory.EnumerateFiles(notes, "*", SearchOption.AllDirectories).Count(file => Flag(ReadJson(file), "Dirty") != false); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return 1; }
     }
 
     /// <summary>The connection with a Google sign-in that works: the one on this PC, the vault's, or a new one the user grants in the dedicated Brave.</summary>
@@ -148,11 +206,13 @@ public sealed class CloudVaultSetup(CloudVaultPaths paths, CloudVaultSystem syst
             (Value<string>(settings, "vaultFolder") ?? "vault") == wanted.VaultFolder;
     }
 
-    private void WriteSettings(CloudVaultConnection connection)
+    private void WriteSettings(CloudVaultConnection connection, string? drive)
     {
         var settings = ReadSettings() ?? new JsonObject();
         settings["driveRemote"] = connection.DriveRemote; settings["vaultRemote"] = connection.VaultRemote; settings["vaultFolder"] = connection.VaultFolder;
         settings["recoveryKitSaved"] = connection.RecoveryKitSaved;
+        settings["autoMount"] = drive != null;
+        if (drive != null) settings["mountPoint"] = drive;
         settings["autoUpdate"] = false; // The session is short, and an update would restart the app in the middle of it.
         if (settings["ui"] is not JsonObject ui) settings["ui"] = ui = new JsonObject();
         ui["thumbnails"] = false; ui["folderPreviews"] = false; ui["preview"] = "off";
@@ -185,10 +245,23 @@ public sealed class CloudVaultSetup(CloudVaultPaths paths, CloudVaultSystem syst
     }
 
     /// <summary>Removes what this session added and puts a changed preview choice back. Says what is left; the rest can be tried again.</summary>
-    public async Task<List<string>> CleanupAsync(SessionJournal journal, Action<string> log, Action checkpoint)
+    public async Task<List<string>> CleanupAsync(SessionJournal journal, string downloadFolder, Action<string> log, Action checkpoint)
     {
         var errors = new List<string>();
         if (journal.CloudVault is not { } mine) return errors;
+        if (mine.OwnsCache && WaitingFiles() > 0)
+        {
+            log("드라이브에 저장한 파일이 보관함에 올라갈 때까지 기다립니다.");
+            var until = DateTime.UtcNow + SendLimit;
+            while (system.IsRunning() && WaitingFiles() > 0 && DateTime.UtcNow < until) await Task.Delay(500);
+            if (WaitingFiles() is > 0 and var waiting && !mine.ToldOfWaitingFiles)
+            {
+                mine.ToldOfWaitingFiles = true; checkpoint();
+                errors.Add($"드라이브에 저장한 파일 {waiting}개가 아직 보관함에 올라가지 않아 CloudVault를 그대로 두었습니다. " +
+                    (system.IsRunning() ? "" : "CloudVault를 다시 켜고 ") + "잠시 뒤 ‘해제 및 정리’를 다시 눌러 주세요. 그때도 남아 있으면 그 파일은 올리지 않고 지웁니다.");
+                return errors;
+            }
+        }
         if (mine.OwnsInstallation || mine.OwnsProfile || mine.OwnsRcloneConfig || mine.OwnsRclone)
             try { await system.StopAsync(); }
             catch (Exception ex) { errors.Add("CloudVault 종료: " + SetupCoordinator.SafeMessage(ex)); return errors; }
@@ -221,6 +294,14 @@ public sealed class CloudVaultSetup(CloudVaultPaths paths, CloudVaultSystem syst
             RemoveIfEmpty(Path.GetDirectoryName(file)!); RemoveIfEmpty(Path.GetDirectoryName(Path.GetDirectoryName(file)!)!);
             return Task.CompletedTask;
         }, () => mine.OwnsRclone = false);
+        await Remove(mine.HidExplorerThumbnails, "탐색기 썸네일 설정 복구", () => { system.ExplorerThumbnailsShown = true; return Task.CompletedTask; }, () => mine.HidExplorerThumbnails = false);
+        await Remove(mine.Drive != null, "드라이브에서 연 파일의 기록 정리", () => { system.Traces.Forget(mine.Drive!, MenuBackup(downloadFolder), journal.CreatedUtc); return Task.CompletedTask; }, () => mine.Drive = null);
+        await Remove(mine.OwnsWinFsp, "WinFsp 제거", () =>
+        {
+            if (system.IsRunning()) throw new SetupException("CloudVault를 트레이에서 종료한 뒤 ‘해제 및 정리’를 다시 눌러 주세요.");
+            log("WinFsp를 제거합니다. Windows가 물으면 ‘예’를 눌러 주세요.");
+            return system.UninstallWinFspAsync();
+        }, () => mine.OwnsWinFsp = false);
         if (mine.Previews is { } before)
         {
             if (system.IsRunning()) log("CloudVault가 켜져 있어 미리보기는 꺼진 상태로 두었습니다. CloudVault의 설정 > 보관함에서 다시 켤 수 있습니다.");

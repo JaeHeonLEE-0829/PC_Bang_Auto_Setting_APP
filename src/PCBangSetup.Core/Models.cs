@@ -72,6 +72,13 @@ public sealed class CloudVaultChanges
     public bool OwnsRcloneConfig { get; set; }
     public bool OwnsRclone { get; set; }
     public bool OwnsCache { get; set; }
+    public bool OwnsWinFsp { get; set; }
+    /// <summary>The drive letter the vault was given on this PC, such as "X:".</summary>
+    public string? Drive { get; set; }
+    /// <summary>Explorer showed thumbnails before, and does again after the cleanup.</summary>
+    public bool HidExplorerThumbnails { get; set; }
+    /// <summary>The user was told once that files on the drive were not sent yet.</summary>
+    public bool ToldOfWaitingFiles { get; set; }
     /// <summary>The preview settings as they were in a profile that is not ours; null while nothing was changed.</summary>
     public CloudVaultPreviewBackup? Previews { get; set; }
 }

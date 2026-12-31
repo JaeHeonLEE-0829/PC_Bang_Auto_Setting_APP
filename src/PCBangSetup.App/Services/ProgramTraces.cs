@@ -26,8 +26,9 @@ public static class ProgramTraces
         }
     }
 
-    private static bool Mentions(byte[] bytes, IReadOnlyCollection<string> folders)
+    internal static bool Mentions(byte[] bytes, IReadOnlyCollection<string> folders, bool ansi = false)
     {
+        if (ansi && Encoding.Latin1.GetString(bytes) is var plain && folders.Any(f => plain.Contains(f, StringComparison.OrdinalIgnoreCase))) return true;
         // The texts lie at even and at odd places of the file.
         string even = Encoding.Unicode.GetString(bytes), odd = bytes.Length == 0 ? "" : Encoding.Unicode.GetString(bytes, 1, bytes.Length - 1);
         return folders.Any(f => even.Contains(f, StringComparison.OrdinalIgnoreCase) || odd.Contains(f, StringComparison.OrdinalIgnoreCase));

@@ -73,7 +73,10 @@ public static class WindowsSecurity
     [DllImport("wintrust.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
     private static extern int WinVerifyTrust(IntPtr window, [In] ref Guid action, ref TrustData data);
 
-    public static void VerifyPublisher(string path, bool brave)
+    public static void VerifyPublisher(string path, bool brave) =>
+        VerifyPublisher(path, brave ? ["Brave Software, Inc.", "Brave Software Inc"] : ["AnyDesk Software GmbH", "philandro Software GmbH"]);
+
+    public static void VerifyPublisher(string path, params string[] publishers)
     {
         var file = new TrustFile { Size = (uint)Marshal.SizeOf<TrustFile>(), File = path };
         var pointer = Marshal.AllocHGlobal(Marshal.SizeOf<TrustFile>());
@@ -88,8 +91,7 @@ public static class WindowsSecurity
             using var certificate = new X509Certificate2(X509Certificate.CreateFromSignedFile(path));
 #pragma warning restore SYSLIB0057
             string name = certificate.GetNameInfo(X509NameType.SimpleName, false);
-            bool valid = brave ? name is "Brave Software, Inc." or "Brave Software Inc" : name is "AnyDesk Software GmbH" or "philandro Software GmbH";
-            if (!valid) throw new SetupException("공식 배포자의 전자서명과 일치하지 않아 실행을 중단했습니다.");
+            if (!publishers.Contains(name, StringComparer.Ordinal)) throw new SetupException("공식 배포자의 전자서명과 일치하지 않아 실행을 중단했습니다.");
         }
         finally { Marshal.DestroyStructure<TrustFile>(pointer); Marshal.FreeHGlobal(pointer); }
     }

@@ -17,7 +17,7 @@ static class FullCycleProbe
     {
         var paths = CloudVaultPaths.Current;
         if (ProcessTools.FindBrave() != null || Directory.Exists(ProcessTools.BraveUserRoot) || ProcessTools.FindAnyDesk() != null || AnyDeskState.IsRunning() ||
-            Directory.Exists(paths.InstallFolder) || Directory.Exists(paths.Profile) || File.Exists(paths.RcloneConfig) || File.Exists(paths.Rclone))
+            WinFsp.Present || Directory.Exists(paths.InstallFolder) || Directory.Exists(paths.Profile) || File.Exists(paths.RcloneConfig) || File.Exists(paths.Rclone))
         { Console.WriteLine("REFUSED: this PC has one of the programs already."); return 2; }
         var result = new JsonObject(); var log = new JsonArray(); int failures = 0; var clock = Stopwatch.StartNew();
         void Note(string text) { lock (log) log.Add($"{clock.Elapsed.TotalSeconds:0.0} {text}"); Console.WriteLine(text); }
@@ -25,7 +25,7 @@ static class FullCycleProbe
         var root = Path.Combine(paths.Local, "PCBangSetup"); var key = WindowsSecurity.JournalKey(root);
         var store = new JournalStore(Path.Combine(root, "Sessions"), key, () => WindowsSecurity.KeepJournalKey(root, key));
         var http = CloudVaultProbe.Http(); var system = new CloudVaultSystem(paths);
-        var coordinator = new SetupCoordinator(store, cloudVault: new CloudVaultSetup(paths, system, new OfficialDownloads(http), new GoogleDriveSignIn(http)));
+        var setup = new CloudVaultSetup(paths, system, new OfficialDownloads(http), new GoogleDriveSignIn(http)); var coordinator = new SetupCoordinator(store, cloudVault: setup);
         string last = "";
         coordinator.Logged += Note;
         coordinator.Updated += u => { if (!u.Message.Contains('%') && last != u.Id + u.State + u.Message) Note($"[{u.Id}] {u.State}: {u.Message}"); last = u.Id + u.State + u.Message; };
@@ -45,16 +45,44 @@ static class FullCycleProbe
             var preferences = JsonNode.Parse(File.ReadAllText(Path.Combine(store.SessionPath(journal), "Profile", "Default", "Preferences")))!;
             Expect("noPasswordSaving", preferences["credentials_enable_service"]?.GetValue<bool>() == false);
             Expect("cloudVaultRuns", system.IsRunning());
+            await TryDriveAsync(paths, system, setup, journal, Expect, Note);
             await File.WriteAllTextAsync(report + ".ready", ""); await Task.Delay(4000);
             var cleanup = Stopwatch.StartNew();
             var errors = await coordinator.CleanupAsync([journal]); result["cleanupSeconds"] = Math.Round(cleanup.Elapsed.TotalSeconds, 1);
             foreach (var error in errors) Note("LEFT: " + error);
             Expect("cleanupComplete", errors.Count == 0);
+            Expect("lateFileSent", Directory.Exists(Cloud) && Directory.EnumerateFiles(Path.Combine(Cloud, "vault")).Count() == 2);
+            Expect("driverGone", !WinFsp.Present); Expect("thumbnailsBack", ExplorerThumbnails.Shown); Expect("recentForgotten", !Recent().Any());
+            if (Directory.Exists(Cloud)) Directory.Delete(Cloud, true);
             Expect("recordsForgotten", AppTraces.ForgetRecords(root, store) && !Directory.Exists(root));
         }
         catch (Exception ex) { failures++; Note("FAILED: " + ex.GetType().Name + " " + ex.Message); }
         result["log"] = log; result["failures"] = failures;
         await File.WriteAllTextAsync(report, result.ToJsonString(new JsonSerializerOptions { WriteIndented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping }));
         return failures == 0 ? 0 : 1;
+    }
+
+    private static readonly string Cloud = Path.Combine(Path.GetTempPath(), "pcbang-probe-cloud");
+    private static IEnumerable<string> Recent() => Directory.EnumerateFiles(Environment.GetFolderPath(Environment.SpecialFolder.Recent), "drive note*.lnk");
+
+    /// <summary>The made-up sign-in reaches no Google Drive. A folder of this PC stands in for it, so that the driver, the letter and CloudVault are the real ones.</summary>
+    private static async Task TryDriveAsync(CloudVaultPaths paths, CloudVaultSystem system, CloudVaultSetup setup, SessionJournal journal, Action<string, bool> expect, Action<string> note)
+    {
+        expect("driverInstalled", WinFsp.Present); expect("thumbnailsOff", !ExplorerThumbnails.Shown);
+        await system.StopAsync(); Directory.CreateDirectory(Path.Combine(Cloud, "vault"));
+        var vault = CloudVaultProbe.MadeUpConnection().Vault;
+        await File.WriteAllTextAsync(paths.RcloneConfig, $"[gdrive]\ntype = alias\nremote = {Cloud}\n\n[gcrypt]\n" + string.Join("\n", vault.Select(p => p.Key + " = " + p.Value)) + "\n");
+        system.StartWithoutPreviews();
+        string drive = journal.CloudVault!.Drive!; var clock = Stopwatch.StartNew();
+        while (!system.DriveReady(drive) && clock.Elapsed.TotalSeconds < 60) await Task.Delay(250);
+        note($"{drive} ready={system.DriveReady(drive)} after {clock.Elapsed.TotalSeconds:0.0}s"); expect("driveConnected", system.DriveReady(drive));
+        if (!system.DriveReady(drive)) return;
+        string file = drive + "\\drive note.txt"; await File.WriteAllTextAsync(file, "synthetic");
+        using (var opened = Process.Start(new ProcessStartInfo(file) { UseShellExecute = true })) { await Task.Delay(4000); expect("fileOpens", opened is { HasExited: false }); opened?.Kill(); }
+        expect("recentNoted", Recent().Any());
+        clock.Restart(); while (setup.WaitingFiles() > 0 && clock.Elapsed.TotalSeconds < 40) await Task.Delay(500);
+        expect("fileSent", setup.WaitingFiles() == 0 && Directory.EnumerateFiles(Path.Combine(Cloud, "vault")).Count() == 1);
+        // This one is still on its way when the cleanup begins.
+        await File.WriteAllBytesAsync(drive + "\\drive note 2.bin", new byte[3_000_000]); expect("fileWaits", setup.WaitingFiles() == 1);
     }
 }

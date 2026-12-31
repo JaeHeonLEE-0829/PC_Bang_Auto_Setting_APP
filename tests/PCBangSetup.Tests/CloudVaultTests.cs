@@ -29,6 +29,15 @@ static class CloudVaultTests
     private sealed class FakeSystem(CloudVaultPaths paths) : CloudVaultSystem(paths)
     {
         public Version? Version; public bool Running, RclonePresent, IgnoresSwitch, FailsUninstall, NoHiddenList;
+        public bool WinFsp = true, RefusesWinFsp, NoDrive; public bool Thumbnails = true; public string? Letter = "X:"; public bool? ThumbnailsAtStart;
+        public override bool HasWinFsp() => WinFsp;
+        public override Task InstallWinFspAsync(string installer)
+        { Calls.Add("driver"); Check(File.Exists(installer)); if (RefusesWinFsp) throw new SetupException("synthetic refusal"); WinFsp = true; return Task.CompletedTask; }
+        public override Task UninstallWinFspAsync() { Calls.Add("remove driver"); if (RefusesWinFsp) throw new SetupException("synthetic refusal"); WinFsp = false; return Task.CompletedTask; }
+        public override string? FreeDrive() => Letter;
+        public override bool DriveReady(string drive) => Running && !NoDrive && WinFsp && JsonNode.Parse(File.ReadAllText(Paths.Settings))!["autoMount"]?.GetValue<bool>() == true;
+        public override bool ExplorerThumbnailsShown { get => Thumbnails; set => Thumbnails = value; }
+        public override DriveTraces Traces => new(Path.Combine(Paths.Roaming, "Recent"), @"Software\PCBangSetup.Tests\none");
         public List<string> Calls { get; } = [];
         public string? SettingsAtStart, ConfigAtStart;
         public override Version? InstalledVersion() => Version;
@@ -47,7 +56,7 @@ static class CloudVaultTests
         }
         public override void StartWithoutPreviews()
         {
-            Calls.Add("start"); Running = true;
+            Calls.Add("start"); Running = true; ThumbnailsAtStart = Thumbnails;
             SettingsAtStart = File.Exists(Paths.Settings) ? File.ReadAllText(Paths.Settings) : null;
             ConfigAtStart = File.Exists(Paths.RcloneConfig) ? File.ReadAllText(Paths.RcloneConfig) : null;
             if (IgnoresSwitch) return;
@@ -89,8 +98,8 @@ static class CloudVaultTests
             }
             else if (url.StartsWith("https://api.github.com/"))
             {
-                bool rclone = url.Contains("rclone/rclone"); byte[] bytes = rclone ? Archive : Installer;
-                string name = rclone ? "rclone-v1.0.0-windows-amd64.zip" : "CloudVault.Setup.13.33.0.exe", repository = rclone ? "rclone/rclone" : "JaeHeonLEE-0829/CloudVault";
+                bool rclone = url.Contains("rclone/rclone"), driver = url.Contains("winfsp/winfsp"); byte[] bytes = rclone ? Archive : Installer;
+                string name = rclone ? "rclone-v1.0.0-windows-amd64.zip" : driver ? "winfsp-1.0.1.msi" : "CloudVault.Setup.13.33.0.exe", repository = rclone ? "rclone/rclone" : driver ? "winfsp/winfsp" : "JaeHeonLEE-0829/CloudVault";
                 string hash = WrongDigest ? new string('0', 64) : Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
                 var asset = new JsonObject { ["name"] = name, ["browser_download_url"] = (ForeignUrl ? "https://attacker.example.test/" : $"https://github.com/{repository}/releases/download/v1/") + name };
                 if (!NoDigest) asset["digest"] = "sha256:" + hash;
@@ -109,10 +118,10 @@ static class CloudVaultTests
         {
             Area = area; Paths = new(Path.Combine(area, "Local"), Path.Combine(area, "Roaming")); Directory.CreateDirectory(Paths.Local); Directory.CreateDirectory(Paths.Roaming);
             System = new(Paths); var http = Net.Client();
-            Setup = new(Paths, System, new OfficialDownloads(http), new GoogleDriveSignIn(http, port)) { StartLimit = TimeSpan.FromMilliseconds(600), HiddenListLimit = TimeSpan.FromMilliseconds(400), SignInLimit = TimeSpan.FromSeconds(5) };
+            Setup = new(Paths, System, new OfficialDownloads(http), new GoogleDriveSignIn(http, port)) { StartLimit = TimeSpan.FromMilliseconds(600), HiddenListLimit = TimeSpan.FromMilliseconds(400), DriveLimit = TimeSpan.FromMilliseconds(400), SendLimit = TimeSpan.FromMilliseconds(700), SignInLimit = TimeSpan.FromSeconds(5) };
         }
-        public Task Prepare(CloudVaultConnection? connection = null) => Setup.PrepareAsync(Journal, connection ?? Connection(), Path.Combine(Area, "Downloads"), Open, Log.Add, Log.Add, () => Checkpoints++, CancellationToken.None);
-        public Task<List<string>> Clean() => Setup.CleanupAsync(Journal, Log.Add, () => Checkpoints++);
+        public Task<string?> Prepare(CloudVaultConnection? connection = null) => Setup.PrepareAsync(Journal, connection ?? Connection(), Path.Combine(Area, "Downloads"), Open, Log.Add, Log.Add, () => Checkpoints++, CancellationToken.None);
+        public Task<List<string>> Clean() => Setup.CleanupAsync(Journal, Path.Combine(Area, "Downloads"), Log.Add, () => Checkpoints++);
         public JsonObject Settings() => JsonNode.Parse(File.ReadAllText(Paths.Settings))!.AsObject();
         public void ForeignProfile(string json) { Directory.CreateDirectory(Paths.Profile); File.WriteAllText(Paths.Settings, json); }
         public void ForeignConfig(string text) { Directory.CreateDirectory(Path.GetDirectoryName(Paths.RcloneConfig)!); File.WriteAllText(Paths.RcloneConfig, text); }
@@ -131,6 +140,71 @@ static class CloudVaultTests
             Check(!late.Setup.HiddenListTaken() && late.Setup.PreviewsOff() && late.Log.Any(l => l.StartsWith("숨긴 목록을 아직 받지 못했습니다")));
             foreach (var text in new[] { "", "{", "[]", "{\"synced\":false}", "{\"synced\":\"true\"}" })
             { File.WriteAllText(late.Paths.HiddenSync, text); Check(!late.Setup.HiddenListTaken()); }
+        });
+        asyncTest("The vault becomes a drive: the driver first, thumbnails off before the start, all of it undone later", async () =>
+        {
+            var b = new Bench(area()); b.System.WinFsp = false; b.System.Letter = "W:";
+            Check(await b.Prepare() == "W:" && b.System.Calls.SequenceEqual(["install", "driver", "start"]) && b.System.ThumbnailsAtStart == false);
+            var settings = JsonNode.Parse(b.System.SettingsAtStart!)!; Check(settings["autoMount"]!.GetValue<bool>() && settings["mountPoint"]!.GetValue<string>() == "W:");
+            Check(b.Journal.CloudVault is { OwnsWinFsp: true, Drive: "W:", HidExplorerThumbnails: true });
+            b.System.Letter = "V:"; Check(await b.Prepare() == "W:" && b.System.Calls.Count(c => c == "driver") == 1); // A second run keeps the letter.
+            Check((await b.Clean()).Count == 0 && b.System.Thumbnails && !b.System.WinFsp && b.System.Calls.Last() == "remove driver");
+            Check(b.Journal.CloudVault is { OwnsWinFsp: false, Drive: null, HidExplorerThumbnails: false });
+        });
+        asyncTest("A driver, a letter and an Explorer setting of the PC's own stay as they are", async () =>
+        {
+            var b = new Bench(area()); b.System.Thumbnails = false; Check(await b.Prepare() == "X:");
+            Check(b.Journal.CloudVault is { OwnsWinFsp: false, HidExplorerThumbnails: false } && (await b.Clean()).Count == 0);
+            Check(b.System.WinFsp && !b.System.Thumbnails && !b.System.Calls.Contains("remove driver"));
+            var full = new Bench(area()); full.System.Letter = null; Check(await full.Prepare() == null && !full.Settings()["autoMount"]!.GetValue<bool>() && full.System.Thumbnails);
+        });
+        asyncTest("Without the driver CloudVault is still set up, and a drive that does not come is said", async () =>
+        {
+            var b = new Bench(area()); b.System.WinFsp = false; b.System.RefusesWinFsp = true;
+            Check(await b.Prepare() == null && b.System.Running && b.Setup.PreviewsOff() && b.System.Thumbnails && !b.Settings()["autoMount"]!.GetValue<bool>());
+            Check(b.Journal.CloudVault is { OwnsWinFsp: false, Drive: null } && b.Log.Any(l => l.Contains("synthetic refusal")) && (await b.Clean()).Count == 0);
+            // Allowed at the second try: CloudVault is started anew, because it connects its drive when it starts.
+            var again = new Bench(area()); again.System.WinFsp = false; again.System.RefusesWinFsp = true; await again.Prepare(); again.System.RefusesWinFsp = false; again.System.Calls.Clear();
+            Check(await again.Prepare() == "X:" && again.System.Calls.SequenceEqual(["driver", "stop", "start"]));
+            again.System.RefusesWinFsp = true; Check((await again.Clean()).Single().Contains("WinFsp") && again.Journal.CloudVault!.OwnsWinFsp && !Directory.Exists(again.Paths.InstallFolder));
+            again.System.RefusesWinFsp = false; Check((await again.Clean()).Count == 0 && !again.System.WinFsp);
+            var slow = new Bench(area()); slow.System.NoDrive = true; Check(await slow.Prepare() == null && slow.Log.Any(l => l.Contains("‘연결’")) && slow.Journal.CloudVault!.Drive == "X:");
+        });
+        asyncTest("Files on the drive that were not sent yet hold the cleanup once", async () =>
+        {
+            var b = new Bench(area()); await b.Prepare(); string notes = Path.Combine(b.Paths.Cache, "vfsMeta", "gcrypt"), note = Path.Combine(notes, "a.txt");
+            Directory.CreateDirectory(notes); File.WriteAllText(note, "{\"Dirty\":true}"); File.WriteAllText(Path.Combine(notes, "b.txt"), "{\"Dirty\":false}");
+            Check(b.Setup.WaitingFiles() == 1); using (File.Open(Path.Combine(notes, "b.txt"), FileMode.Open, FileAccess.Read, FileShare.None)) Check(b.Setup.WaitingFiles() == 2);
+            Check((await b.Clean()).Single().Contains("파일 1개") && b.System.Running && File.Exists(b.Paths.RcloneConfig) && File.Exists(note) && b.Journal.CloudVault!.Drive == "X:");
+            Check((await b.Clean()).Count == 0 && !Directory.Exists(b.Paths.Cache));
+            var sent = new Bench(area()); await sent.Prepare(); notes = Path.Combine(sent.Paths.Cache, "vfsMeta"); Directory.CreateDirectory(notes); note = Path.Combine(notes, "a.txt"); File.WriteAllText(note, "{\"Dirty\":true}");
+            _ = Task.Delay(200).ContinueWith(_ => File.WriteAllText(note, "{\"Dirty\":false}")); Check((await sent.Clean()).Count == 0);
+        });
+        test("Only recent files of the vault's drive are forgotten, and a menu from before is put back", () =>
+        {
+            const string key = @"Software\PCBangSetup.Tests\RecentDocs"; var folder = area(); string recent = Path.Combine(folder, "Recent"), menus = Path.Combine(recent, "AutomaticDestinations"), backup = Path.Combine(folder, "backup");
+            byte[] Wide(string text) => Encoding.Unicode.GetBytes(text); void Put(string path, byte[] bytes, int minutes) { File.WriteAllBytes(path, bytes); File.SetCreationTimeUtc(path, DateTime.UtcNow.AddMinutes(minutes)); File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(minutes)); }
+            Directory.CreateDirectory(menus); var since = DateTime.UtcNow.AddMinutes(-5); var traces = new DriveTraces(recent, key);
+            string shared = Path.Combine(menus, "a.automaticDestinations-ms"), fresh = Path.Combine(menus, "b.automaticDestinations-ms"), other = Path.Combine(menus, "c.automaticDestinations-ms");
+            Put(shared, Wide(@"C:\Games\x.txt"), -60); traces.Keep(backup);
+            Put(shared, Wide(@"C:\Games\x.txt X:\비밀\film.mp4"), 0); File.SetCreationTimeUtc(shared, DateTime.UtcNow.AddMinutes(-60)); Put(fresh, [1, .. Wide(@"X:\film.mp4")], 0); Put(other, Wide(@"D:\film.mp4"), 0);
+            string mine = Path.Combine(recent, "film.mp4.lnk"), ansi = Path.Combine(recent, "note.lnk"), theirs = Path.Combine(recent, "report.lnk"), old = Path.Combine(recent, "old.lnk");
+            Put(mine, Wide(@"X:\비밀\film.mp4"), 0); Put(ansi, Encoding.Latin1.GetBytes(@"X:\note.txt"), 0); Put(theirs, Wide(@"D:\report.txt"), 0); Put(old, Wide(@"X:\their-own.txt"), -60);
+            try
+            {
+                using (var documents = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(key)) using (var kind = documents.CreateSubKey(".mp4"))
+                {
+                    documents.SetValue("0", Wide("report.txt\0report.lnk\0")); documents.SetValue("7", Wide("film.mp4\0film.mp4.lnk\0")); documents.SetValue("MRUListEx", new byte[] { 7, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255 });
+                    kind.SetValue("0", Wide("film.mp4\0film.mp4.lnk\0")); kind.SetValue("MRUListEx", new byte[] { 0, 0, 0, 0, 255, 255, 255, 255 });
+                }
+                traces.Forget("X:", backup, since);
+                Check(!File.Exists(mine) && !File.Exists(ansi) && File.Exists(theirs) && File.Exists(old));
+                Check(File.ReadAllBytes(shared).SequenceEqual(Wide(@"C:\Games\x.txt")) && !File.Exists(fresh) && File.Exists(other));
+                using var after = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(key)!; using var films = after.OpenSubKey(".mp4")!;
+                Check(after.GetValueNames().Order().SequenceEqual(["0", "MRUListEx"]) && ((byte[])after.GetValue("MRUListEx")!).SequenceEqual(new byte[] { 0, 0, 0, 0, 255, 255, 255, 255 }));
+                Check(films.GetValueNames().SequenceEqual(["MRUListEx"]) && ((byte[])films.GetValue("MRUListEx")!).SequenceEqual(new byte[] { 255, 255, 255, 255 }));
+            }
+            finally { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(@"Software\PCBangSetup.Tests", false); }
         });
         test("CloudVault connection is imported with its own remote names and written back unchanged", () =>
         {
