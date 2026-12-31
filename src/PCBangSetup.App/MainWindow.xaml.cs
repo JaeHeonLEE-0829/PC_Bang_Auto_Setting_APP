@@ -87,7 +87,7 @@ public partial class MainWindow : Window
         SetBusy(true); string? problem;
         try { problem = await coordinator.TryPhoneAsync(vault, CancellationToken.None); }
         finally { SetBusy(false); }
-        MessageBox.Show(this, problem ?? "보관함의 네이버 아이디로 시험 메일을 보냈습니다.\n\n1분 안에 휴대폰에 알림이 뜨는지 확인해 주세요. 메일은 왔는데 알림이 없으면 네이버 앱(또는 네이버 메일 앱)의 알림 설정에서 메일을 켜 주세요. 메일이 없으면 스팸메일함을 확인해 주세요.", "휴대폰 알림 시험");
+        MessageBox.Show(this, problem ?? "보관함의 네이버 아이디로 시험 메일을 보냈습니다.\n\n1분 안에 휴대폰에 알림이 뜨는지 확인해 주세요. 네이버 앱은 답장과 VIP 메일만 알려 줍니다. 처음 한 번 네이버 앱에서 이 메일을 열고 보낸사람을 눌러 ‘VIP지정’을 해 주세요. 메일이 없으면 스팸메일함을 확인해 주세요.", "휴대폰 알림 시험");
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
